@@ -1,4 +1,5 @@
 #requires -Version 7.5
+param([ValidateSet('all','RustProof','RustNativeSmoke','RustLifetime')][string]$Focus = 'all')
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot '../scripts/ci-disconnect-spike.ps1'
 if (!(Test-Path -LiteralPath $source)) { throw 'Missing hosted spike controller' }
@@ -12,6 +13,739 @@ function Assert-Throws([scriptblock]$Action, [string]$Name) {
   $failed = $false
   try { & $Action } catch { $failed = $true }
   if (!$failed) { throw "Accepted unsafe scenario: $Name" }
+}
+& {
+  $scratch = [IO.Directory]::CreateTempSubdirectory('t00-rust-proof-')
+  try {
+    $root = Join-Path $scratch.FullName 'controller'
+    $childRoot = Join-Path $root 'child'
+    $target = Join-Path $childRoot 'target'
+    $sourceDir = Join-Path $root 'source'
+    $supportDir = Join-Path $sourceDir 'bridge\rust\tests\support'
+    $depsDir = Join-Path $target 'debug\deps'
+    New-Item -ItemType Directory -Path $supportDir,$depsDir | Out-Null
+    $manifestPath = Join-Path $sourceDir 'bridge\rust\Cargo.toml'
+    $srcPath = Join-Path $supportDir 'contract_server.rs'
+    '[package]' | Set-Content -LiteralPath $manifestPath
+    'fn main() {}' | Set-Content -LiteralPath $srcPath
+    $exeRel = 'debug/deps/contract_server-0123.exe'
+    $exeFull = Join-Path $depsDir 'contract_server-0123.exe'
+    [IO.File]::WriteAllBytes($exeFull, [Text.Encoding]::ASCII.GetBytes("MZ-inert-contract-server-test-bytes`n"))
+    $expectedSha = (Get-FileHash -LiteralPath $exeFull -Algorithm SHA256).Hash.ToLowerInvariant()
+    $buildLog = Join-Path $root 'cargo-build.log'
+    $commit = 'b' * 40
+    $rustVer = 'rustc 1.100.0 (0ef1bc386 2026-11-09)'
+    $cargoVer = 'cargo 1.100.0 (3acc79c0c 2026-11-05)'
+    function Write-CargoLog([string]$Path, $ArtifactOverrides = @{}, $BuildFinished = @{ reason = 'build-finished'; success = $true }, [object[]]$ExtraRows = @()) {
+      $baseArtifact = [ordered]@{
+        reason = 'compiler-artifact'
+        manifest_path = $manifestPath
+        target = [ordered]@{
+          kind = @('test')
+          crate_types = @('bin')
+          name = 'contract-server'
+          src_path = $srcPath
+          test = $true
+        }
+        filenames = @($exeFull, ($exeFull -replace '\.exe$', '.pdb'))
+        executable = $exeFull
+        fresh = $false
+      }
+      foreach ($key in $ArtifactOverrides.Keys) {
+        if ($key -eq 'target' -and $ArtifactOverrides[$key] -is [Collections.IDictionary]) {
+          foreach ($tk in $ArtifactOverrides[$key].Keys) { $baseArtifact['target'][$tk] = $ArtifactOverrides[$key][$tk] }
+        } else {
+          $baseArtifact[$key] = $ArtifactOverrides[$key]
+        }
+      }
+      $depRow = @{
+        reason = 'compiler-artifact'
+        manifest_path = $manifestPath
+        target = @{ kind = @('lib'); crate_types = @('lib'); name = 'razer-hid-helper'; src_path = (Join-Path $sourceDir 'bridge\rust\src\lib.rs'); test = $true }
+        filenames = @((Join-Path $depsDir 'librazer_hid_helper.rlib'))
+        executable = $null
+        fresh = $false
+      }
+      $scriptRow = @{ reason = 'build-script-executed'; package_id = 'razer-hid-helper@0.1.0' }
+      $rows = [Collections.Generic.List[string]]::new()
+      $rows.Add(($depRow | ConvertTo-Json -Depth 8 -Compress))
+      $rows.Add(($scriptRow | ConvertTo-Json -Depth 8 -Compress))
+      $rows.Add(($baseArtifact | ConvertTo-Json -Depth 8 -Compress))
+      foreach ($extra in $ExtraRows) {
+        if ($extra -is [string]) { $rows.Add($extra) }
+        else { $rows.Add(($extra | ConvertTo-Json -Depth 8 -Compress)) }
+      }
+      if ($null -ne $BuildFinished) { $rows.Add(($BuildFinished | ConvertTo-Json -Depth 8 -Compress)) }
+      [IO.File]::WriteAllLines($Path, $rows, [Text.UTF8Encoding]::new($false))
+    }
+    Write-CargoLog $buildLog
+    function New-ValidRust {
+      @{ root = $root; childRoot = $childRoot; target = $target; source = $sourceDir; manifestPath = $manifestPath; srcPath = $srcPath; buildLog = $buildLog; commit = $commit; rustVersion = $rustVer; cargoVersion = $cargoVer }
+    }
+    function New-ValidResult {
+      @{ exitCode = 0; targetFilesBefore = 0; executable = $exeRel; sha256 = $expectedSha; versions = @{ rust = $rustVer; cargo = $cargoVer } }
+    }
+
+    # Positive test with inert bytes + stripping arbitrary child fields
+    $noisyResult = New-ValidResult
+    $noisyResult.extra = 'result-extra-sentinel'
+    $noisyResult.stderr = 'private-stderr-sentinel'
+    $noisyResult.buildLog = 'C:\child-selected\fake.log'
+    $noisyResult.versions.extra = 'versions-extra-sentinel'
+    $proof = Read-SpikeRustProof (New-ValidRust) $noisyResult
+    if ($proof -isnot [Collections.IDictionary] -or @($proof.Keys).Count -ne 6) { throw 'Read-SpikeRustProof did not return exact allowlisted shape' }
+    if ($proof.exitCode -isnot [int] -or $proof.exitCode -ne 0 -or $proof.targetFilesBefore -isnot [int] -or $proof.targetFilesBefore -ne 0) { throw 'Read-SpikeRustProof lost typed zero counters' }
+    if ($proof.executable -cne $exeRel -or $proof.sha256 -cne $expectedSha -or $proof.rustVersion -cne $rustVer -or $proof.cargoVersion -cne $cargoVer) { throw 'Read-SpikeRustProof returned unexpected field values' }
+    if (($proof | ConvertTo-Json -Depth 8) -match 'extra-sentinel|stderr-sentinel|child-selected') { throw 'Read-SpikeRustProof published arbitrary child fields' }
+
+    # Positive normalization: uppercase sha256, backslash executable, mixed slashes in Cargo artifact, minimal 1.100.0 version
+    $mixedExe = "$target\debug/deps\contract_server-0123.exe"
+    Write-CargoLog $buildLog @{ executable = $mixedExe; filenames = @($mixedExe) }
+    $normResult = New-ValidResult
+    $normResult.executable = 'debug\deps\contract_server-0123.exe'
+    $normResult.sha256 = $expectedSha.ToUpperInvariant()
+    $normProof = Read-SpikeRustProof (New-ValidRust) $normResult
+    if ($normProof.executable -cne $exeRel -or $normProof.sha256 -cne $expectedSha) { throw 'Read-SpikeRustProof failed normalization' }
+    $minRust = New-ValidRust; $minRust.Remove('rustVersion'); $minRust.Remove('cargoVersion')
+    $minResult = New-ValidResult; $minResult.versions = @{ rust = '1.100.0'; cargo = '1.100.0' }
+    $minProof = Read-SpikeRustProof $minRust $minResult
+    if ($minProof.rustVersion -cne '1.100.0' -or $minProof.cargoVersion -cne '1.100.0') { throw 'Read-SpikeRustProof failed minimal 1.100.0 check' }
+
+    # Restore standard valid Cargo log before negative tests
+    Write-CargoLog $buildLog
+
+    # Negative: missing/non-dictionary proof & scalar/type rejections
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) $null } 'null result'
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) @((New-ValidResult)) } 'array result'
+    Assert-Throws { Read-SpikeRustProof $null (New-ValidResult) } 'null controller metadata'
+    foreach ($badCase in @(
+      @{ name = 'nonzero exitCode'; edit = { param($x) $x.exitCode = 1 } },
+      @{ name = 'missing exitCode'; edit = { param($x) $x.Remove('exitCode') } },
+      @{ name = 'string exitCode'; edit = { param($x) $x.exitCode = '0' } },
+      @{ name = 'bool exitCode'; edit = { param($x) $x.exitCode = $false } },
+      @{ name = 'array exitCode'; edit = { param($x) $x.exitCode = @(0) } },
+      @{ name = 'nonzero targetFilesBefore'; edit = { param($x) $x.targetFilesBefore = 1 } },
+      @{ name = 'missing targetFilesBefore'; edit = { param($x) $x.Remove('targetFilesBefore') } },
+      @{ name = 'array targetFilesBefore'; edit = { param($x) $x.targetFilesBefore = @(0) } },
+      @{ name = 'missing executable'; edit = { param($x) $x.Remove('executable') } },
+      @{ name = 'empty executable'; edit = { param($x) $x.executable = '  ' } },
+      @{ name = 'array executable'; edit = { param($x) $x.executable = @($exeRel) } },
+      @{ name = 'rooted drive executable'; edit = { param($x) $x.executable = $exeFull } },
+      @{ name = 'rooted slash executable'; edit = { param($x) $x.executable = '/debug/deps/contract_server-0123.exe' } },
+      @{ name = 'rooted backslash executable'; edit = { param($x) $x.executable = '\debug\deps\contract_server-0123.exe' } },
+      @{ name = 'traversal .. executable'; edit = { param($x) $x.executable = 'debug/../../evil.exe' } },
+      @{ name = 'dot segment executable'; edit = { param($x) $x.executable = 'debug/./deps/contract_server-0123.exe' } },
+      @{ name = 'ADS colon executable'; edit = { param($x) $x.executable = 'debug/deps/contract_server-0123.exe:stream' } },
+      @{ name = 'missing sha256'; edit = { param($x) $x.Remove('sha256') } },
+      @{ name = 'array sha256'; edit = { param($x) $x.sha256 = @($expectedSha) } },
+      @{ name = 'bad hex sha256'; edit = { param($x) $x.sha256 = 'g' * 64 } },
+      @{ name = 'short sha256'; edit = { param($x) $x.sha256 = 'a' * 63 } },
+      @{ name = 'mismatched sha256'; edit = { param($x) $x.sha256 = $(if ($expectedSha[0] -eq '0') { '1' } else { '0' }) + $expectedSha.Substring(1) } },
+      @{ name = 'missing versions'; edit = { param($x) $x.Remove('versions') } },
+      @{ name = 'array versions'; edit = { param($x) $x.versions = @(@{ rust = $rustVer; cargo = $cargoVer }) } },
+      @{ name = 'array rust version'; edit = { param($x) $x.versions.rust = @($rustVer) } },
+      @{ name = 'array cargo version'; edit = { param($x) $x.versions.cargo = @($cargoVer) } },
+      @{ name = 'wrong rust version'; edit = { param($x) $x.versions.rust = 'rustc 1.99.0 (0ef1bc386 2026-11-09)' } },
+      @{ name = 'nightly rust version'; edit = { param($x) $x.versions.rust = 'rustc 1.100.0-nightly (0ef1bc386 2026-11-09)' } },
+      @{ name = 'wrong cargo version'; edit = { param($x) $x.versions.cargo = 'cargo 1.100.1 (3acc79c0c 2026-11-05)' } },
+      @{ name = 'missing cargo version'; edit = { param($x) $x.versions.Remove('cargo') } },
+      @{ name = 'minimal version rejected when banner expected'; edit = { param($x) $x.versions.rust = '1.100.0' } },
+      @{ name = 'mismatched commit in result'; edit = { param($x) $x.commit = 'a' * 40 } }
+    )) {
+      $badRes = New-ValidResult
+      & $badCase.edit $badRes
+      Assert-Throws { Read-SpikeRustProof (New-ValidRust) $badRes } $badCase.name
+    }
+
+    # Negative: missing/empty executable on disk & executable mismatch vs artifact
+    $otherExe = Join-Path $depsDir 'other_contract_server.exe'
+    [IO.File]::WriteAllBytes($otherExe, [Text.Encoding]::ASCII.GetBytes('other'))
+    $otherSha = (Get-FileHash -LiteralPath $otherExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $mismatchRes = New-ValidResult; $mismatchRes.executable = 'debug/deps/other_contract_server.exe'; $mismatchRes.sha256 = $otherSha
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) $mismatchRes } 'executable mismatch vs Cargo artifact'
+    $emptyExe = Join-Path $depsDir 'empty.exe'
+    [IO.File]::WriteAllBytes($emptyExe, [byte[]]@())
+    $emptySha = (Get-FileHash -LiteralPath $emptyExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-CargoLog $buildLog @{ executable = $emptyExe; filenames = @($emptyExe) }
+    $emptyRes = New-ValidResult; $emptyRes.executable = 'debug/deps/empty.exe'; $emptyRes.sha256 = $emptySha
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) $emptyRes } 'zero-byte executable'
+    Remove-Item -LiteralPath $emptyExe -Force
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) $emptyRes } 'missing executable file'
+
+    # Negative: Cargo NDJSON log rejections (wrong target name/kind/src_path, multiple artifacts, fresh=true, failed build-finished, outside target, invalid JSON)
+    $outsideExe = Join-Path $scratch.FullName 'outside.exe'
+    [IO.File]::WriteAllBytes($outsideExe, [Text.Encoding]::ASCII.GetBytes('outside'))
+    $outsideSrc = Join-Path $scratch.FullName 'outside_contract_server.rs'
+    'fn main() {}' | Set-Content -LiteralPath $outsideSrc
+    $wrongSrc = Join-Path $supportDir 'other.rs'
+    'fn main() {}' | Set-Content -LiteralPath $wrongSrc
+
+    Write-CargoLog $buildLog @{ target = @{ name = 'other-server' } }
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'wrong target.name'
+
+    Write-CargoLog $buildLog @{ target = @{ kind = @('bin') } }
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'wrong target.kind bin'
+
+    Write-CargoLog $buildLog @{ target = @{ kind = 'test' } }
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'non-array target.kind'
+
+    Write-CargoLog $buildLog @{ target = @{ test = $false } }
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'target.test false'
+
+    Write-CargoLog $buildLog @{ target = @{ src_path = $wrongSrc } }
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'wrong target.src_path inside source'
+
+    Write-CargoLog $buildLog @{ target = @{ src_path = $outsideSrc } }
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'target.src_path outside source'
+
+    Write-CargoLog $buildLog @{ fresh = $true }
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'fresh = true'
+
+    Write-CargoLog $buildLog @{ fresh = 'false' }
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'non-bool fresh'
+
+    $dupArtifact = @{ reason = 'compiler-artifact'; manifest_path = $manifestPath; target = @{ kind = @('test'); name = 'contract-server'; src_path = $srcPath; test = $true }; executable = $exeFull; fresh = $false }
+    Write-CargoLog $buildLog @{} @{ reason = 'build-finished'; success = $true } @($dupArtifact)
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'multiple contract-server compiler-artifacts'
+
+    Write-CargoLog $buildLog @{} @{ reason = 'build-finished'; success = $false }
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'build-finished success false'
+
+    function Assert-BuildLogReleased([string]$LogPath) {
+      $stream = [IO.File]::Open($LogPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+      try { } finally { if ($stream) { $stream.Dispose() } }
+      Remove-Item -LiteralPath $LogPath -Force
+    }
+    Write-CargoLog $buildLog @{ executable = $outsideExe; filenames = @($outsideExe) }
+    $outsideSha = (Get-FileHash -LiteralPath $outsideExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    & {
+      $script:hashedPaths = [Collections.Generic.List[string]]::new()
+      $realGetFileHash = Get-Command Get-FileHash -CommandType Cmdlet
+      function Get-FileHash {
+        param($LiteralPath,$Path,$Algorithm)
+        $script:hashedPaths.Add($LiteralPath)
+        & $realGetFileHash -LiteralPath $LiteralPath -Algorithm $Algorithm
+      }
+      $outsideRes = New-ValidResult; $outsideRes.executable = '..\outside.exe'; $outsideRes.sha256 = $outsideSha
+      Assert-Throws { Read-SpikeRustProof (New-ValidRust) $outsideRes } 'artifact executable outside target'
+      $rootedOutsideRes = New-ValidResult; $rootedOutsideRes.executable = $outsideExe; $rootedOutsideRes.sha256 = $outsideSha
+      Assert-Throws { Read-SpikeRustProof (New-ValidRust) $rootedOutsideRes } 'rooted outside executable'
+      if ($script:hashedPaths.Count) { throw 'Read-SpikeRustProof hashed a path outside controller target' }
+    }
+    Assert-BuildLogReleased $buildLog
+
+    Write-CargoLog $buildLog @{} @{ reason = 'build-finished'; success = $true } @('not-valid-json')
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'invalid JSON line in build log'
+    Assert-BuildLogReleased $buildLog
+
+    [IO.File]::WriteAllText($buildLog, '')
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'empty build log'
+    $decoyLog = Join-Path $root 'decoy-child-build.log'
+    Write-CargoLog $decoyLog
+    $childSelectedLogRes = New-ValidResult; $childSelectedLogRes.buildLog = $decoyLog
+    Assert-Throws { Read-SpikeRustProof (New-ValidRust) $childSelectedLogRes } 'child-selected buildLog ignored when controller buildLog empty'
+
+    # Restore valid Cargo log for controller metadata & reparse-point checks
+    Write-CargoLog $buildLog
+
+    # Negative: controller buildLog placement & commit checks
+    $badCommitRust = New-ValidRust; $badCommitRust.commit = 'bad-commit'
+    Assert-Throws { Read-SpikeRustProof $badCommitRust (New-ValidResult) } 'bad controller commit'
+    $targetLog = Join-Path $target 'child-log.json'
+    Copy-Item -LiteralPath $buildLog -Destination $targetLog
+    $targetLogRust = New-ValidRust; $targetLogRust.buildLog = $targetLog
+    Assert-Throws { Read-SpikeRustProof $targetLogRust (New-ValidResult) } 'buildLog inside target'
+    $childLog = Join-Path $childRoot 'child-log.json'
+    Copy-Item -LiteralPath $buildLog -Destination $childLog
+    $childLogRust = New-ValidRust; $childLogRust.buildLog = $childLog
+    Assert-Throws { Read-SpikeRustProof $childLogRust (New-ValidResult) } 'buildLog inside childRoot'
+    $outsideLog = Join-Path $scratch.FullName 'outside-log.json'
+    Copy-Item -LiteralPath $buildLog -Destination $outsideLog
+    $outsideLogRust = New-ValidRust; $outsideLogRust.buildLog = $outsideLog
+    Assert-Throws { Read-SpikeRustProof $outsideLogRust (New-ValidResult) } 'buildLog outside controller root'
+    $missingLogRust = New-ValidRust; $missingLogRust.buildLog = Join-Path $root 'missing-build.log'
+    $childLogRes = New-ValidResult; $childLogRes.buildLog = $buildLog
+    Assert-Throws { Read-SpikeRustProof $missingLogRust $childLogRes } 'child-selected buildLog ignored'
+
+    # Negative: ReparsePoint / Junction checks (real NTFS junctions, unprivileged)
+    function Assert-ReparseRejected([scriptblock]$Action, [string]$Name) {
+      $msg = ''
+      try { & $Action } catch { $msg = $_.Exception.Message }
+      if ($msg -notmatch 'ReparsePoint') { throw "ReparsePoint guard did not reject $Name (message='$msg')" }
+    }
+    $junctions = [Collections.Generic.List[string]]::new()
+    $targetJunction = Join-Path $childRoot 'target-junction'
+    New-Item -ItemType Junction -Path $targetJunction -Target $target | Out-Null
+    $junctions.Add($targetJunction)
+    $jRust = New-ValidRust; $jRust.target = $targetJunction
+    Assert-ReparseRejected { Read-SpikeRustProof $jRust (New-ValidResult) } 'target as Junction'
+
+    $junctionDebugParent = Join-Path $scratch.FullName 'real-debug'
+    New-Item -ItemType Directory -Path (Join-Path $junctionDebugParent 'deps') | Out-Null
+    $junctionExe = Join-Path $junctionDebugParent 'deps\contract_server-0123.exe'
+    Copy-Item -LiteralPath $exeFull -Destination $junctionExe
+    $subJunctionTarget = Join-Path $childRoot 'target-sub-junction'
+    New-Item -ItemType Directory -Path $subJunctionTarget | Out-Null
+    $subDebugJunction = Join-Path $subJunctionTarget 'debug'
+    New-Item -ItemType Junction -Path $subDebugJunction -Target $junctionDebugParent | Out-Null
+    $junctions.Add($subDebugJunction)
+    $subLog = Join-Path $root 'sub-junction-build.log'
+    $subExe = Join-Path $subDebugJunction 'deps\contract_server-0123.exe'
+    $subArtifact = @{ reason = 'compiler-artifact'; manifest_path = $manifestPath; target = @{ kind = @('test'); name = 'contract-server'; src_path = $srcPath; test = $true }; executable = $subExe; fresh = $false }
+    [IO.File]::WriteAllLines($subLog, @(($subArtifact | ConvertTo-Json -Depth 8 -Compress), '{"reason":"build-finished","success":true}'), [Text.UTF8Encoding]::new($false))
+    $subJRust = New-ValidRust; $subJRust.target = $subJunctionTarget; $subJRust.buildLog = $subLog
+    Assert-ReparseRejected { Read-SpikeRustProof $subJRust (New-ValidResult) } 'intermediate target\debug Junction'
+
+    $sourceJunction = Join-Path $root 'source-junction'
+    New-Item -ItemType Junction -Path $sourceJunction -Target $sourceDir | Out-Null
+    $junctions.Add($sourceJunction)
+    $sJRust = New-ValidRust; $sJRust.source = $sourceJunction; $sJRust.manifestPath = Join-Path $sourceJunction 'bridge\rust\Cargo.toml'; $sJRust.srcPath = Join-Path $sourceJunction 'bridge\rust\tests\support\contract_server.rs'
+    Assert-ReparseRejected { Read-SpikeRustProof $sJRust (New-ValidResult) } 'source as Junction'
+
+    $logJunctionDir = Join-Path $root 'log-junction'
+    $realLogDir = Join-Path $root 'real-log-dir'
+    New-Item -ItemType Directory -Path $realLogDir | Out-Null
+    Copy-Item -LiteralPath $buildLog -Destination (Join-Path $realLogDir 'cargo-build.log')
+    New-Item -ItemType Junction -Path $logJunctionDir -Target $realLogDir | Out-Null
+    $junctions.Add($logJunctionDir)
+    $lJRust = New-ValidRust; $lJRust.buildLog = Join-Path $logJunctionDir 'cargo-build.log'
+    Assert-ReparseRejected { Read-SpikeRustProof $lJRust (New-ValidResult) } 'buildLog inside Junction directory'
+
+    # Leaf ReparsePoint check: try real file SymbolicLink if permitted without privilege, else scoped Get-Item leaf attribute fixture
+    $leafSym = Join-Path $depsDir 'sym_contract_server.exe'
+    $symCreated = $false
+    try {
+      New-Item -ItemType SymbolicLink -Path $leafSym -Target $exeFull -ErrorAction Stop | Out-Null
+      $symCreated = $true
+    } catch { $symCreated = $false }
+    if ($symCreated) {
+      Write-CargoLog $buildLog @{ executable = $leafSym; filenames = @($leafSym) }
+      $symRes = New-ValidResult; $symRes.executable = 'debug/deps/sym_contract_server.exe'
+      Assert-ReparseRejected { Read-SpikeRustProof (New-ValidRust) $symRes } 'executable leaf SymbolicLink'
+      Remove-Item -LiteralPath $leafSym -Force
+    } else {
+      & {
+        $realGetItem = Get-Command Get-Item -CommandType Cmdlet
+        function Get-Item {
+          param($LiteralPath,[switch]$Force,$ErrorAction)
+          $item = & $realGetItem -LiteralPath $LiteralPath -Force:$Force -ErrorAction:$ErrorAction
+          if ($LiteralPath -eq $exeFull) {
+            return [pscustomobject]@{ FullName = $item.FullName; PSIsContainer = $false; Attributes = ($item.Attributes -bor [IO.FileAttributes]::ReparsePoint); LinkType = 'SymbolicLink'; Length = $item.Length }
+          }
+          $item
+        }
+        Assert-ReparseRejected { Read-SpikeRustProof (New-ValidRust) (New-ValidResult) } 'executable leaf ReparsePoint'
+      }
+    }
+  } finally {
+    if ($junctions) {
+      foreach ($j in $junctions) {
+        if (Test-Path -LiteralPath $j) { [IO.Directory]::Delete($j, $false) }
+      }
+    }
+    $scratch.Delete($true)
+  }
+}
+if ($Focus -ceq 'RustProof') {
+  Write-Output 'PASS Read-SpikeRustProof direct checks'
+  return
+}
+if ($Focus -in @('RustNativeSmoke','RustLifetime')) {
+  & {
+    $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+    $commit = (Invoke-SpikeCleanGit $repoRoot @('rev-parse','HEAD') | Out-String).Trim()
+    $scratch = [IO.Directory]::CreateTempSubdirectory('t00-rust-native-smoke-')
+    $hasCargoHome = Test-Path -LiteralPath 'Env:CARGO_HOME'
+    $savedCargoHome = if ($hasCargoHome) { (Get-Item -LiteralPath 'Env:CARGO_HOME').Value } else { $null }
+    try {
+      if (!$hasCargoHome -or [string]::IsNullOrWhiteSpace($savedCargoHome)) {
+        $defaultCargo = Join-Path ([Environment]::GetEnvironmentVariable('USERPROFILE')) '.cargo'
+        if (Test-Path -LiteralPath $defaultCargo) { Set-Item -LiteralPath 'Env:CARGO_HOME' -Value $defaultCargo }
+      }
+      $root = Join-Path $scratch.FullName 'controller'
+      $childRoot = Join-Path $root 'child'
+      $null = New-Item -ItemType Directory -Path $childRoot
+      $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+      if (!$isAdmin) {
+        function Set-SpikeAcl { param($Path,$Sid,$Rights) } # Unprivileged temp smoke cannot SetOwner(Administrators).
+        function Assert-SpikeSealed { param($Path,$ControllerSid) } # Unprivileged temp inherits user Modify ACE.
+      }
+      $manifest = @{ root = $root; childRoot = $childRoot; sid = '' }
+      $t0 = [Diagnostics.Stopwatch]::StartNew()
+      $rust = Install-SpikeRust $manifest $repoRoot $commit
+      $provisionSeconds = [math]::Round($t0.Elapsed.TotalSeconds, 2)
+
+      # Lifetime regression: throwing TextWriter during real Cargo streaming must leave zero live owned Cargo/rustc processes
+      if (!('SpikeThrowingTextWriter' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+public sealed class SpikeThrowingTextWriter : TextWriter {
+  private readonly int _limit;
+  private int _count;
+  public SpikeThrowingTextWriter(int limit) { _limit = limit; }
+  public override Encoding Encoding => new UTF8Encoding(false);
+  public override void WriteLine(string value) {
+    if (++_count >= _limit) throw new IOException("Simulated stdout failure at line " + _count);
+  }
+  public override void Write(char value) {}
+}
+'@
+      }
+      $leakTarget = Join-Path $childRoot 'target-leak'
+      $null = New-Item -ItemType Directory -Path $leakTarget
+      $leakRust = $rust.Clone(); $leakRust.target = $leakTarget
+      $escapedRun = [regex]::Escape($scratch.Name)
+      $prevOut = [Console]::Out
+      $throwingWriter = [SpikeThrowingTextWriter]::new(15)
+      $stdoutFailure = ''
+      $leaked = @()
+      try {
+        [Console]::SetOut($throwingWriter)
+        try { $null = Invoke-SpikeRustBuild $leakRust } catch { $stdoutFailure = $_.Exception.Message }
+      } finally {
+        [Console]::SetOut($prevOut)
+        $throwingWriter.Dispose()
+        $leaked = @(Get-CimInstance Win32_Process | Where-Object {
+          $_.ProcessId -ne $PID -and (
+            ($_.ExecutablePath -and $_.ExecutablePath -match $escapedRun) -or
+            ($_.CommandLine -and $_.CommandLine -match $escapedRun)
+          )
+        })
+        foreach ($orphan in $leaked) {
+          $procObj = Get-Process -Id $orphan.ProcessId -ErrorAction SilentlyContinue
+          if ($procObj -and !$procObj.HasExited) {
+            $procObj.Kill($true)
+            $null = $procObj.WaitForExit(5000)
+          }
+        }
+      }
+      if ($stdoutFailure -notmatch 'Simulated stdout failure at line 15') {
+        throw "Expected simulated stdout failure, got: $stdoutFailure"
+      }
+      if ($leaked.Count) {
+        $summary = ($leaked | ForEach-Object { "$($_.Name)($($_.ProcessId))" }) -join ','
+        throw "Owned Cargo process tree leaked $($leaked.Count) live process(es) after exception: $summary"
+      }
+      if ($Focus -ceq 'RustLifetime') {
+        Write-Output "PASS RustLifetime provision=${provisionSeconds}s leaked=0 aclMocked=$(!$isAdmin)"
+      } else {
+        $smokeEnvKeys = @('RUSTUP_HOME','RUSTUP_TOOLCHAIN','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET_DIR','RUSTC')
+        $savedSmokeEnv = @{}
+        foreach ($sk in $smokeEnvKeys) {
+          if (Test-Path -LiteralPath "Env:$sk") { $savedSmokeEnv[$sk] = (Get-Item -LiteralPath "Env:$sk").Value }
+          Remove-Item -LiteralPath "Env:$sk" -ErrorAction SilentlyContinue
+        }
+        Set-Item -LiteralPath 'Env:RUSTFLAGS' -Value ''
+        Set-Item -LiteralPath 'Env:RUSTUP_TOOLCHAIN' -Value 'sentinel-toolchain'
+        $t1 = [Diagnostics.Stopwatch]::StartNew()
+        $prevOut = [Console]::Out
+        $writer = [IO.StreamWriter]::new($rust.buildLog, $false, [Text.UTF8Encoding]::new($false))
+        try {
+          [Console]::SetOut($writer)
+          $buildResult = Invoke-SpikeRustBuild $rust
+          if ((Test-Path -LiteralPath 'Env:RUSTUP_HOME') -or (Test-Path -LiteralPath 'Env:CARGO_ENCODED_RUSTFLAGS') -or
+              (Test-Path -LiteralPath 'Env:CARGO_BUILD_TARGET_DIR') -or (Test-Path -LiteralPath 'Env:RUSTC') -or
+              !(Test-Path -LiteralPath 'Env:RUSTFLAGS') -or (Get-Item -LiteralPath 'Env:RUSTFLAGS').Value -cne '' -or
+              (Get-Item -LiteralPath 'Env:RUSTUP_TOOLCHAIN').Value -cne 'sentinel-toolchain') {
+            throw 'Invoke-SpikeRustBuild failed to preserve absent/empty/non-empty environment variables after success'
+          }
+        } finally {
+          [Console]::SetOut($prevOut)
+          $writer.Dispose()
+          foreach ($sk in $smokeEnvKeys) {
+            if ($savedSmokeEnv.ContainsKey($sk)) { Set-Item -LiteralPath "Env:$sk" -Value $savedSmokeEnv[$sk] }
+            else { Remove-Item -LiteralPath "Env:$sk" -ErrorAction SilentlyContinue }
+          }
+        }
+        $compileSeconds = [math]::Round($t1.Elapsed.TotalSeconds, 2)
+
+        $t2 = [Diagnostics.Stopwatch]::StartNew()
+        $proof = Read-SpikeRustProof $rust $buildResult
+        $verifySeconds = [math]::Round($t2.Elapsed.TotalSeconds, 2)
+
+        $exePath = Join-Path $rust.target ($proof.executable.Replace('/', '\'))
+        $actualSha = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($proof.exitCode -ne 0 -or $proof.targetFilesBefore -ne 0 -or $proof.sha256 -cne $actualSha -or
+            $proof.rustVersion -cne $rust.rustVersion -or $proof.cargoVersion -cne $rust.cargoVersion) {
+          throw 'RustNativeSmoke proof verification failed'
+        }
+        Write-Output "PASS RustNativeSmoke provision=${provisionSeconds}s coldBuild=${compileSeconds}s verify=${verifySeconds}s exe=$($proof.executable) sha256=$($proof.sha256) msvc=$($rust.msvcVersion) sdk=$($rust.sdkVersion) aclMocked=$(!$isAdmin)"
+      }
+    } finally {
+      if ($hasCargoHome) { Set-Item -LiteralPath 'Env:CARGO_HOME' -Value $savedCargoHome }
+      else { Remove-Item -LiteralPath 'Env:CARGO_HOME' -ErrorAction SilentlyContinue }
+      foreach ($f in Get-ChildItem -LiteralPath $scratch.FullName -Recurse -File -Force -ErrorAction SilentlyContinue) {
+        if ($f.IsReadOnly) { $f.IsReadOnly = $false }
+      }
+      $scratch.Delete($true)
+    }
+  }
+  return
+}
+& {
+  $scratch = [IO.Directory]::CreateTempSubdirectory('t00-rust-provision-')
+  $savedEnv = @{}
+  $trackedEnv = @('RUSTUP_HOME','ProgramFiles(x86)','GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_PREFIX')
+  foreach ($k in $trackedEnv) {
+    if (Test-Path -LiteralPath "Env:$k") { $savedEnv[$k] = (Get-Item -LiteralPath "Env:$k").Value }
+  }
+  $junctions = [Collections.Generic.List[string]]::new()
+  try {
+    $repo = Join-Path $scratch.FullName 'repo'
+    $otherRepo = Join-Path $scratch.FullName 'other-repo'
+    $null = New-Item -ItemType Directory -Path "$repo\bridge\rust\tests\support","$repo\tests\fixtures",$otherRepo
+    '[package]' | Set-Content -LiteralPath "$repo\bridge\rust\Cargo.toml"
+    'version = 3' | Set-Content -LiteralPath "$repo\bridge\rust\Cargo.lock"
+    'fn main() { /* committed */ }' | Set-Content -LiteralPath "$repo\bridge\rust\tests\support\contract_server.rs"
+    '{}' | Set-Content -LiteralPath "$repo\tests\fixtures\adapter-parity.json"
+    'channel = "1.100.0"' | Set-Content -LiteralPath "$repo\rust-toolchain.toml"
+    'other' | Set-Content -LiteralPath "$otherRepo\marker.txt"
+
+    Invoke-SpikeWithoutGitSelectors {
+      foreach ($r in @($repo,$otherRepo)) {
+        & git -C $r init --quiet
+        & git -C $r config user.email 'test@example.invalid'
+        & git -C $r config user.name 'Test'
+        & git -C $r add .
+        & git -C $r commit --quiet --no-gpg-sign -m 'init'
+      }
+    }
+    $commitA = (Invoke-SpikeCleanGit $repo @('rev-parse','HEAD') | Out-String).Trim()
+    $commitB = (Invoke-SpikeCleanGit $otherRepo @('rev-parse','HEAD') | Out-String).Trim()
+
+    # Dirty working tree & untracked file in source must NOT leak into staged source
+    'fn main() { /* dirty-uncommitted */ }' | Set-Content -LiteralPath "$repo\bridge\rust\tests\support\contract_server.rs"
+    'fn secret() {}' | Set-Content -LiteralPath "$repo\bridge\rust\untracked.rs"
+
+    $root = Join-Path $scratch.FullName 'ctrl'
+    $childRoot = Join-Path $root 'child'
+    $null = New-Item -ItemType Directory -Path $root,$childRoot
+    $manifest = @{ root = $root; childRoot = $childRoot; sid = 'S-1-5-21-1-2-3-1001' }
+
+    # Reject wrong commit
+    Assert-Throws { Install-SpikeRust $manifest $repo $commitB } 'wrong commit'
+
+    # Reject preexisting target (empty dir, non-empty dir, file, junction)
+    $targetPath = Join-Path $childRoot 'target'
+    $null = New-Item -ItemType Directory -Path $targetPath
+    Assert-Throws { Install-SpikeRust $manifest $repo $commitA } 'preexisting empty target'
+    'stale' | Set-Content -LiteralPath "$targetPath\stale.txt"
+    Assert-Throws { Install-SpikeRust $manifest $repo $commitA } 'preexisting non-empty target'
+    Remove-Item -LiteralPath $targetPath -Recurse -Force
+    'file' | Set-Content -LiteralPath $targetPath
+    Assert-Throws { Install-SpikeRust $manifest $repo $commitA } 'preexisting file target'
+    Remove-Item -LiteralPath $targetPath -Force
+    $jTargetReal = Join-Path $scratch.FullName 'j-real-target'
+    $null = New-Item -ItemType Directory -Path $jTargetReal
+    $null = New-Item -ItemType Junction -Path $targetPath -Target $jTargetReal
+    $junctions.Add($targetPath)
+    Assert-Throws { Install-SpikeRust $manifest $repo $commitA } 'junction preexisting target'
+    [IO.Directory]::Delete($targetPath, $false)
+    $null = $junctions.Remove($targetPath)
+
+    # Inherited GIT_* selectors ignored and preserved on error & success
+    Set-Item -LiteralPath 'Env:GIT_DIR' -Value "$otherRepo\.git"
+    Set-Item -LiteralPath 'Env:GIT_WORK_TREE' -Value $otherRepo
+    Set-Item -LiteralPath 'Env:GIT_INDEX_FILE' -Value "$otherRepo\.git\index"
+    Set-Item -LiteralPath 'Env:GIT_PREFIX' -Value 'nested/'
+    Assert-Throws { Install-SpikeRust $manifest $repo $commitB } 'inherited GIT_* cannot spoof commit'
+    if ($env:GIT_DIR -cne "$otherRepo\.git" -or $env:GIT_WORK_TREE -cne $otherRepo -or $env:GIT_INDEX_FILE -cne "$otherRepo\.git\index" -or $env:GIT_PREFIX -cne 'nested/') {
+      throw 'Install-SpikeRust failed to restore inherited GIT_* selectors after rejection'
+    }
+
+    # Missing toolchain & missing vswhere fail closed
+    $emptyRustup = Join-Path $scratch.FullName 'empty-rustup'
+    $null = New-Item -ItemType Directory -Path $emptyRustup
+    Set-Item -LiteralPath 'Env:RUSTUP_HOME' -Value $emptyRustup
+    Assert-Throws { Install-SpikeRust $manifest $repo $commitA } 'missing 1.100.0 toolchain'
+    if ($savedEnv.ContainsKey('RUSTUP_HOME')) { Set-Item -LiteralPath 'Env:RUSTUP_HOME' -Value $savedEnv['RUSTUP_HOME'] }
+    else { Remove-Item -LiteralPath 'Env:RUSTUP_HOME' -ErrorAction SilentlyContinue }
+
+    $emptyProgFiles = Join-Path $scratch.FullName 'empty-pf86'
+    $null = New-Item -ItemType Directory -Path $emptyProgFiles
+    Set-Item -LiteralPath 'Env:ProgramFiles(x86)' -Value $emptyProgFiles
+    Assert-Throws { Install-SpikeRust $manifest $repo $commitA } 'missing vswhere'
+    if ($savedEnv.ContainsKey('ProgramFiles(x86)')) { Set-Item -LiteralPath 'Env:ProgramFiles(x86)' -Value $savedEnv['ProgramFiles(x86)'] }
+    else { Remove-Item -LiteralPath 'Env:ProgramFiles(x86)' -ErrorAction SilentlyContinue }
+
+    # Resolve-SpikeMsvcAndSdk negative checks (missing MSVC, missing link.exe, missing SDK, reparse points)
+    $fakeVs = Join-Path $scratch.FullName 'fake-vs'
+    $fakeSdk = Join-Path $scratch.FullName 'fake-sdk'
+    $null = New-Item -ItemType Directory -Path $fakeVs,$fakeSdk
+    Assert-Throws { Resolve-SpikeMsvcAndSdk $fakeVs $fakeSdk } 'missing VC\Tools\MSVC'
+    $fakeVcBin = Join-Path $fakeVs 'VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64'
+    $null = New-Item -ItemType Directory -Path $fakeVcBin,"$fakeVs\VC\Tools\MSVC\14.44.35207\include","$fakeVs\VC\Tools\MSVC\14.44.35207\lib\x64"
+    Assert-Throws { Resolve-SpikeMsvcAndSdk $fakeVs $fakeSdk } 'missing MSVC link.exe'
+    'link' | Set-Content -LiteralPath "$fakeVcBin\link.exe"
+    Assert-Throws { Resolve-SpikeMsvcAndSdk $fakeVs $fakeSdk } 'missing Windows SDK Lib'
+    $null = New-Item -ItemType Directory -Path "$fakeSdk\Lib\10.0.26100.0\ucrt\x64","$fakeSdk\Lib\10.0.26100.0\um\x64","$fakeSdk\Include\10.0.26100.0\ucrt","$fakeSdk\Include\10.0.26100.0\shared","$fakeSdk\Include\10.0.26100.0\um"
+    Assert-Throws { Resolve-SpikeMsvcAndSdk $fakeVs $fakeSdk } 'missing Windows SDK kernel32.lib'
+    'lib' | Set-Content -LiteralPath "$fakeSdk\Lib\10.0.26100.0\um\x64\kernel32.lib"
+    $jSdk = Join-Path $scratch.FullName 'j-sdk'
+    $null = New-Item -ItemType Junction -Path $jSdk -Target $fakeSdk
+    $junctions.Add($jSdk)
+    Assert-Throws { Resolve-SpikeMsvcAndSdk $fakeVs $jSdk } 'junction Windows SDK root'
+
+    # Positive Install-SpikeRust provisioning & metadata check (scoped fast toolchain/vendor mocks; real git archive + config.toml + read-only + Get-SpikeTreeSeal)
+    & {
+      $mockState = @{ acl = [Collections.Generic.List[string]]::new(); sealed = [Collections.Generic.List[string]]::new() }
+      function Set-SpikeAcl([string]$Path, [string]$Sid, [string]$Rights = 'ReadAndExecute') { $mockState.acl.Add("${Path}:${Sid}:$Rights") }
+      function Assert-SpikeSealed([string]$Path, [string]$ControllerSid) { $mockState.sealed.Add($Path) }
+      function Resolve-SpikeRustToolchainSource { @{ root = "$scratch\fake-tc-src"; rustVersion = 'rustc 1.100.0 (0ef1bc386 2026-11-09)'; cargoVersion = 'cargo 1.100.0 (3acc79c0c 2026-11-05)' } }
+      function Resolve-SpikeMsvcAndSdk { @{ msvcVersion = '14.44.35207'; sdkVersion = '10.0.26100.0'; vcBin = $fakeVcBin; linker = "$fakeVcBin\link.exe"; linkerSha256 = 'e' * 64; include = "$fakeVs\VC\Tools\MSVC\14.44.35207\include"; lib = "$fakeVs\VC\Tools\MSVC\14.44.35207\lib\x64" } }
+      function mockCargoVendor {
+        param($Cmd,$Flag1,$Flag2,$Flag3,$ManifestPath,$VendorOut)
+        if ($script:vendorShouldFail) { $global:LASTEXITCODE = 1; return }
+        $null = New-Item -ItemType Directory -Path "$VendorOut\hidapi"
+        '[package]' | Set-Content -LiteralPath "$VendorOut\hidapi\Cargo.toml"
+        $global:LASTEXITCODE = 0
+      }
+      function Copy-SpikeRustToolchain([string]$SourceRoot, [string]$DestRoot) {
+        $null = New-Item -ItemType Directory -Path "$DestRoot\bin"
+        'rustc' | Set-Content -LiteralPath "$DestRoot\bin\rustc.exe"
+        @{ root = $DestRoot; rustc = "$DestRoot\bin\rustc.exe"; cargo = 'mockCargoVendor'; files = 1; sha256 = 'd' * 64 }
+      }
+      $rustMeta = Install-SpikeRust $manifest $repo $commitA
+      if ($env:GIT_DIR -cne "$otherRepo\.git" -or $env:GIT_WORK_TREE -cne $otherRepo -or $env:GIT_INDEX_FILE -cne "$otherRepo\.git\index" -or $env:GIT_PREFIX -cne 'nested/') {
+        throw 'Install-SpikeRust failed to restore inherited GIT_* selectors after success'
+      }
+      if ($rustMeta.commit -cne $commitA -or $rustMeta.target -cne $targetPath -or $rustMeta.buildLog -cne "$root\Child-before.log") {
+        throw 'Install-SpikeRust metadata paths or commit mismatch'
+      }
+      if (@(Get-ChildItem -LiteralPath $rustMeta.target -Force).Count -ne 0) { throw 'Install-SpikeRust target was not empty' }
+      if ((Get-Content -LiteralPath $rustMeta.srcPath -Raw) -match 'dirty-uncommitted' -or (Test-Path -LiteralPath "$($rustMeta.source)\bridge\rust\untracked.rs")) {
+        throw 'Install-SpikeRust staged dirty or untracked source files'
+      }
+      $cfg = Get-Content -LiteralPath "$($rustMeta.cargoHome)\config.toml" -Raw
+      if ($cfg -notmatch 'replace-with = "vendored-sources"' -or $cfg -notmatch 'offline = true' -or !(Test-Path -LiteralPath "$($rustMeta.cargoHome)\.package-cache")) {
+        throw 'Install-SpikeRust did not configure offline vendored CARGO_HOME'
+      }
+      foreach ($f in Get-ChildItem -LiteralPath $rustMeta.cargoHome -Recurse -File -Force) {
+        if (!$f.IsReadOnly) { throw "Vendored cargo-home file is not ReadOnly: $($f.Name)" }
+      }
+      if ($mockState.acl -notcontains "$root\rust`:$($manifest.sid)`:ReadAndExecute" -or $mockState.acl -notcontains "$targetPath`:$($manifest.sid)`:Modify") {
+        throw 'Install-SpikeRust did not apply expected ACLs'
+      }
+
+      # Explicit Install-SpikeRust vendor env preservation (absent/empty/non-empty on success & exception)
+      $vKeys = @('CARGO_HOME','RUSTC','PATH')
+      $vSaved = @{}
+      foreach ($vk in $vKeys) { if (Test-Path -LiteralPath "Env:$vk") { $vSaved[$vk] = (Get-Item -LiteralPath "Env:$vk").Value } }
+      try {
+        Remove-Item -LiteralPath 'Env:RUSTC' -ErrorAction SilentlyContinue
+        Set-Item -LiteralPath 'Env:CARGO_HOME' -Value ''
+        $root2 = Join-Path $scratch.FullName 'ctrl2'; $child2 = Join-Path $root2 'child'
+        $null = New-Item -ItemType Directory -Path $root2,$child2
+        $script:vendorShouldFail = $false
+        $null = Install-SpikeRust @{ root = $root2; childRoot = $child2; sid = $manifest.sid } $repo $commitA
+        if ((Test-Path -LiteralPath 'Env:RUSTC') -or !(Test-Path -LiteralPath 'Env:CARGO_HOME') -or (Get-Item -LiteralPath 'Env:CARGO_HOME').Value -cne '') {
+          throw 'Install-SpikeRust vendor env did not preserve absent/empty values on success'
+        }
+        Set-Item -LiteralPath 'Env:RUSTC' -Value 'orig-rustc'
+        Set-Item -LiteralPath 'Env:CARGO_HOME' -Value (Join-Path ([Environment]::GetEnvironmentVariable('USERPROFILE')) '.cargo')
+        $root3 = Join-Path $scratch.FullName 'ctrl3'; $child3 = Join-Path $root3 'child'
+        $null = New-Item -ItemType Directory -Path $root3,$child3
+        $script:vendorShouldFail = $true
+        Assert-Throws { Install-SpikeRust @{ root = $root3; childRoot = $child3; sid = $manifest.sid } $repo $commitA } 'Install-SpikeRust vendor failure'
+        if ((Get-Item -LiteralPath 'Env:RUSTC').Value -cne 'orig-rustc' -or (Get-Item -LiteralPath 'Env:CARGO_HOME').Value -cne (Join-Path ([Environment]::GetEnvironmentVariable('USERPROFILE')) '.cargo')) {
+          throw 'Install-SpikeRust vendor env did not restore values on exception'
+        }
+      } finally {
+        Remove-Variable -Name vendorShouldFail -Scope Script -ErrorAction SilentlyContinue
+        foreach ($vk in $vKeys) {
+          if ($vSaved.ContainsKey($vk)) { Set-Item -LiteralPath "Env:$vk" -Value $vSaved[$vk] }
+          else { Remove-Item -LiteralPath "Env:$vk" -ErrorAction SilentlyContinue }
+        }
+      }
+    }
+  } finally {
+    foreach ($k in $trackedEnv) {
+      if ($savedEnv.ContainsKey($k)) { Set-Item -LiteralPath "Env:$k" -Value $savedEnv[$k] }
+      else { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
+    }
+    foreach ($j in $junctions) { if (Test-Path -LiteralPath $j) { [IO.Directory]::Delete($j, $false) } }
+    foreach ($f in Get-ChildItem -LiteralPath $scratch.FullName -Recurse -File -Force -ErrorAction SilentlyContinue) {
+      if ($f.IsReadOnly) { $f.IsReadOnly = $false }
+    }
+    $scratch.Delete($true)
+  }
+}
+& {
+  # Explicit env-var preservation regressions for Invoke-SpikeWithoutGitSelectors and Invoke-SpikeRustBuild
+  $scratch = [IO.Directory]::CreateTempSubdirectory('t00-rust-env-')
+  $allKeys = @('GIT_DIR','RUSTC','CARGO_HOME','CARGO_TARGET_DIR','INCLUDE','LIB','PATH','RUSTUP_HOME','RUSTUP_TOOLCHAIN','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET_DIR')
+  $savedAll = @{}
+  foreach ($k in $allKeys) { if (Test-Path -LiteralPath "Env:$k") { $savedAll[$k] = (Get-Item -LiteralPath "Env:$k").Value } }
+  try {
+    # Invoke-SpikeWithoutGitSelectors: absent, empty '', and non-empty across normal return & exception
+    Remove-Item -LiteralPath 'Env:GIT_DIR' -ErrorAction SilentlyContinue
+    $null = Invoke-SpikeWithoutGitSelectors { if (Test-Path -LiteralPath 'Env:GIT_DIR') { throw 'GIT_DIR leaked into action' } }
+    if (Test-Path -LiteralPath 'Env:GIT_DIR') { throw 'Invoke-SpikeWithoutGitSelectors created empty GIT_DIR on normal return' }
+    Assert-Throws { Invoke-SpikeWithoutGitSelectors { throw 'boom' } } 'selector helper normal throw'
+    if (Test-Path -LiteralPath 'Env:GIT_DIR') { throw 'Invoke-SpikeWithoutGitSelectors created empty GIT_DIR on exception' }
+
+    Set-Item -LiteralPath 'Env:GIT_DIR' -Value ''
+    $null = Invoke-SpikeWithoutGitSelectors { if (Test-Path -LiteralPath 'Env:GIT_DIR') { throw 'empty GIT_DIR was not cleared inside action' } }
+    if (!(Test-Path -LiteralPath 'Env:GIT_DIR') -or (Get-Item -LiteralPath 'Env:GIT_DIR').Value -cne '') { throw 'Invoke-SpikeWithoutGitSelectors dropped present empty GIT_DIR on return' }
+    Assert-Throws { Invoke-SpikeWithoutGitSelectors { throw 'boom' } } 'selector helper empty throw'
+    if (!(Test-Path -LiteralPath 'Env:GIT_DIR') -or (Get-Item -LiteralPath 'Env:GIT_DIR').Value -cne '') { throw 'Invoke-SpikeWithoutGitSelectors dropped present empty GIT_DIR on exception' }
+
+    Set-Item -LiteralPath 'Env:GIT_DIR' -Value 'orig-git-dir'
+    $null = Invoke-SpikeWithoutGitSelectors { if (Test-Path -LiteralPath 'Env:GIT_DIR') { throw 'non-empty GIT_DIR was not cleared inside action' } }
+    if ((Get-Item -LiteralPath 'Env:GIT_DIR').Value -cne 'orig-git-dir') { throw 'Invoke-SpikeWithoutGitSelectors lost GIT_DIR on return' }
+    Assert-Throws { Invoke-SpikeWithoutGitSelectors { throw 'boom' } } 'selector helper non-empty throw'
+    if ((Get-Item -LiteralPath 'Env:GIT_DIR').Value -cne 'orig-git-dir') { throw 'Invoke-SpikeWithoutGitSelectors lost GIT_DIR on exception' }
+
+    # Invoke-SpikeRustBuild env restoration on exception (absent, empty '', and non-empty)
+    $src = Join-Path $scratch.FullName 'src'
+    $tgt = Join-Path $scratch.FullName 'tgt'
+    $ch = Join-Path $scratch.FullName 'cargo-home'
+    $tcBin = Join-Path $scratch.FullName 'tc\bin'
+    $vcBin = Join-Path $scratch.FullName 'vc'
+    $null = New-Item -ItemType Directory -Path $src,$tgt,$ch,$tcBin,$vcBin
+    $badRustc = Join-Path $tcBin 'rustc.exe'
+    $badCargo = Join-Path $tcBin 'cargo.exe'
+    'not-pe' | Set-Content -LiteralPath $badRustc,$badCargo
+    $badBuildRust = @{ source = $src; target = $tgt; rustc = $badRustc; cargo = $badCargo; cargoHome = $ch; vcBin = $vcBin; include = 'C:\inc'; lib = 'C:\lib' }
+
+    $nonPathKeys = @('RUSTC','CARGO_HOME','CARGO_TARGET_DIR','INCLUDE','LIB','RUSTUP_HOME','RUSTUP_TOOLCHAIN','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET_DIR')
+    foreach ($k in $nonPathKeys) { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
+    $origPath = (Get-Item -LiteralPath 'Env:PATH').Value
+    Assert-Throws { Invoke-SpikeRustBuild $badBuildRust } 'Invoke-SpikeRustBuild absent env failure'
+    foreach ($k in $nonPathKeys) {
+      if (Test-Path -LiteralPath "Env:$k") { throw "Invoke-SpikeRustBuild created empty $k when originally absent" }
+    }
+    if ((Get-Item -LiteralPath 'Env:PATH').Value -cne $origPath) { throw 'Invoke-SpikeRustBuild failed to restore PATH' }
+
+    Set-Item -LiteralPath 'Env:RUSTUP_HOME' -Value ''
+    Set-Item -LiteralPath 'Env:RUSTFLAGS' -Value ''
+    Set-Item -LiteralPath 'Env:RUSTC' -Value ''
+    Set-Item -LiteralPath 'Env:RUSTUP_TOOLCHAIN' -Value 'orig-tc'
+    Set-Item -LiteralPath 'Env:CARGO_ENCODED_RUSTFLAGS' -Value 'orig-enc'
+    Set-Item -LiteralPath 'Env:CARGO_BUILD_TARGET_DIR' -Value 'orig-dir'
+    Set-Item -LiteralPath 'Env:CARGO_HOME' -Value 'orig-cargo'
+    Assert-Throws { Invoke-SpikeRustBuild $badBuildRust } 'Invoke-SpikeRustBuild present empty/non-empty env failure'
+    foreach ($ek in @('RUSTUP_HOME','RUSTFLAGS','RUSTC')) {
+      if (!(Test-Path -LiteralPath "Env:$ek") -or (Get-Item -LiteralPath "Env:$ek").Value -cne '') { throw "Invoke-SpikeRustBuild dropped empty $ek on exception" }
+    }
+    if ((Get-Item -LiteralPath 'Env:RUSTUP_TOOLCHAIN').Value -cne 'orig-tc' -or
+        (Get-Item -LiteralPath 'Env:CARGO_ENCODED_RUSTFLAGS').Value -cne 'orig-enc' -or
+        (Get-Item -LiteralPath 'Env:CARGO_BUILD_TARGET_DIR').Value -cne 'orig-dir' -or
+        (Get-Item -LiteralPath 'Env:CARGO_HOME').Value -cne 'orig-cargo') {
+      throw 'Invoke-SpikeRustBuild failed to restore non-empty env vars on exception'
+    }
+    foreach ($ak in @('CARGO_TARGET_DIR','INCLUDE','LIB')) {
+      if (Test-Path -LiteralPath "Env:$ak") { throw "Invoke-SpikeRustBuild leaked absent $ak on exception" }
+    }
+  } finally {
+    foreach ($k in $allKeys) {
+      if ($savedAll.ContainsKey($k)) { Set-Item -LiteralPath "Env:$k" -Value $savedAll[$k] }
+      else { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
+    }
+    $scratch.Delete($true)
+  }
 }
 & {
   $scratch = [IO.Directory]::CreateTempSubdirectory('t00-browser-seal-')
@@ -537,6 +1271,7 @@ foreach ($name in @('RUNNER_TRACKING_ID','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN',
   $shell = 'chromium_headless_shell-1248\chrome-headless-shell-win64\chrome-headless-shell.exe'
   $browser = @{ playwright = '1.64.1'; revision = '1248'; version = '156.0.8078.4'; lockSha256 = 'b' * 64; probeSha256 = 'a' * 64
     executable = $shell; sha256 = 'c' * 64; packageFiles = 20; packageSha256 = 'd' * 64; cacheFiles = 30; cacheSha256 = 'e' * 64 }
+  $rustReceipt = @{ exitCode = 0; targetFilesBefore = 0; executable = 'debug/deps/contract_server-0123.exe'; sha256 = 'f' * 64 }
   $fixture = @{ branch = 'refs/heads/codex/t00-preflight'; receipt = @{}; launched = @(); forbidden = @(); removed = @() }
   $childResult = @{ sid = $expectedSid; pid = 1234; canaryDenied = $true; outputWritable = $true; profileWritable = $true; start = 102; end = 102
     versions = @{ powershell = '7.5.4'; node = 'v24.19.0' }; probe = @{ connected = $true; loopback = $true }
@@ -558,6 +1293,11 @@ foreach ($name in @('RUNNER_TRACKING_ID','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN',
   function Assert-SpikeSealed { param($Path,$ControllerSid) }
   function Install-SpikeTools { param($Root,$Pwsh,$Node) @{ pwsh = "$Root\powershell\pwsh.exe"; node = 'nodeFixture'; runtimeFiles = 1; runtimeManifest = $expectedRuntime; runtimeHash = $expectedRuntimeHash } }
   function Install-SpikeBrowser($Root, $Node, $Source) { $browser + @{ cache = "$Root\playwright-cache"; packages = "$Root\node_modules"; lock = "$Root\package-lock.json"; probe = "$Root\browser-probe.mjs" } }
+  function Install-SpikeRust($Manifest, $Source, $Commit) { @{ target = "$($Manifest.childRoot)\target"; commit = $Commit } }
+  function Read-SpikeRustProof($Rust, $Result) {
+    if ($Rust.commit -cne $expectedCommit -or $Result -ne $rustReceipt) { throw 'Missing observed Cargo result or commit in preparation' }
+    $rustReceipt
+  }
   function Get-SpikeTreeSeal($Path) {
     if ($Path -like '*\node_modules') { return @{ files = 20; sha256 = 'd' * 64 } }
     if ($Path -like '*\playwright-cache') { return @{ files = 30; sha256 = 'e' * 64 } }
@@ -590,6 +1330,7 @@ foreach ($name in @('RUNNER_TRACKING_ID','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN',
   function Unregister-ScheduledTask { $fixture.forbidden += 'watchdog removal'; throw 'Connected preparation reached watchdog removal' }
   $oldSha = $env:GITHUB_SHA; $env:GITHUB_SHA = $expectedCommit
   try {
+    $childResult.rust = $rustReceipt
     $childResult.extra = 'receipt-extra-sentinel'
     $childResult.probe.extra = 'probe-extra-sentinel'
     $childResult.versions.extra = 'versions-extra-sentinel'
@@ -600,6 +1341,7 @@ foreach ($name in @('RUNNER_TRACKING_ID','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN',
     if ($receipt.tools.runtimeManifest -cne $expectedRuntime -or $receipt.tools.runtimeFiles -ne 1 -or $receipt.tools.runtimeHash -cne $expectedRuntimeHash -or $receipt.tools.powershellVersion -cne '7.5.4' -or $receipt.tools.nodeVersion -cne 'v24.19.0') { throw 'Incorrect runtime manifest in connected receipt' }
     if ($receipt.before.sid -cne $expectedSid -or !$receipt.before.canaryDenied -or !$receipt.before.probe.connected -or !$receipt.before.probe.loopback) { throw 'Connected receipt lost the standard-user baseline' }
     if (!$receipt.browser.dom -or !$receipt.browser.profilePrivate -or $receipt.browser.executable -cne "[controller]\playwright-cache\$shell" -or $receipt.browser.version -cne '156.0.8078.4' -or $receipt.browser.playwright -cne '1.64.1' -or $receipt.browser.revision -cne '1248' -or $receipt.browser.sha256 -cne ('c' * 64) -or $receipt.browser.lockSha256 -cne ('b' * 64) -or $receipt.browser.packageSha256 -cne ('d' * 64) -or $receipt.browser.cacheSha256 -cne ('e' * 64) -or $receipt.before.browser) { throw 'Chromium headless shell proof is missing or invalid' }
+    if (!$receipt.rust -or $receipt.rust.exitCode -ne 0 -or $receipt.rust.targetFilesBefore -ne 0 -or $receipt.rust.executable -cne 'debug/deps/contract_server-0123.exe' -or $receipt.rust.sha256 -cne ('f' * 64) -or $receipt.before.rust) { throw 'Connected receipt does not prove a cold contract-server link under the standard account' }
     if (($fixture.launched -join ',') -cne 'Child/before' -or $fixture.forbidden.Count -or $fixture.removed.Count -ne 1 -or $fixture.receipt.ContainsKey('proof.json')) { throw 'Connected preparation reached a disconnect operation or proof path' }
     $childResult.probe.loopback = $false; $fixture.receipt.Clear()
     Assert-Throws { Invoke-SpikeRun 1>$null } 'connected preparation with a failed loopback'
@@ -637,6 +1379,15 @@ foreach ($name in @('RUNNER_TRACKING_ID','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN',
       if (!$failed -or $failed.pass -or $failed.before -or [bool]$failed.cleanupError -ne $stuck -or
           $fixture.kills.Count -ne 1 -or $fixture.kills[0] -ne $true -or $fixture.waits.Count -ne 2 -or $fixture.waits[1] -le 0) { throw 'Connected timeout did not terminate the owned process tree and check parent exit' }
     }
+    $fixture.timeout = $false; $childResult.browser = $validBrowser.Clone()
+    $childResult.Remove('rust'); $fixture.receipt.Clear()
+    Assert-Throws { Invoke-SpikeRun 1>$null } 'connected preparation missing rust result'
+    $failed = $fixture.receipt['connected-preparation.json']
+    if (!$failed -or $failed.pass -or $failed.rust -or $failed.before -or $failed.browser -or ($failed | ConvertTo-Json -Depth 16) -match 'extra-sentinel') { throw 'Missing child Rust proof published partial connected receipt' }
+    $childResult.rust = @{ exitCode = 1; untrusted = 'rust-secret-sentinel' }; $fixture.receipt.Clear()
+    Assert-Throws { Invoke-SpikeRun 1>$null } 'connected preparation invalid rust result'
+    $failed = $fixture.receipt['connected-preparation.json']
+    if (!$failed -or $failed.pass -or $failed.rust -or $failed.before -or $failed.browser -or ($failed | ConvertTo-Json -Depth 16) -match 'rust-secret-sentinel|extra-sentinel') { throw 'Invalid child Rust proof leaked or published partial connected receipt' }
   } finally { $env:GITHUB_SHA = $oldSha }
 }
 Write-Output 'PASS hosted spike guards, recovery fences, deadline independence, immutable-path ACL checks and connected preparation (platform operations mocked)'

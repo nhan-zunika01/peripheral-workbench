@@ -36,6 +36,34 @@ jobs:
           git diff --quiet HEAD -- package-lock.json
           npm ci --ignore-scripts --include=dev --no-audit --no-fund
           git diff --quiet HEAD -- package-lock.json
+      - name: Provision pinned Rust toolchain and locked Cargo cache
+        if: matrix.scenario == 'connected-preflight'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git diff --quiet HEAD -- bridge/rust/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'bridge/rust/Cargo.lock is dirty before Rust provisioning' }
+          rustup toolchain install 1.100.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          $sysroot = (& rustup run 1.100.0-x86_64-pc-windows-msvc rustc --print sysroot | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sysroot)) { throw 'Failed to resolve pinned Rust 1.100.0 sysroot' }
+          $tcBin = Join-Path $sysroot 'bin'
+          $rustcExe = Join-Path $tcBin 'rustc.exe'
+          $cargoExe = Join-Path $tcBin 'cargo.exe'
+          $rustcVer = (& $rustcExe --version | Out-String).Trim()
+          $cargoVer = (& $cargoExe --version | Out-String).Trim()
+          if ($rustcVer -cnotmatch '^rustc 1\.100\.0(?: \([0-9a-f]+ \d{4}-\d{2}-\d{2}\))?$' -or
+              $cargoVer -cnotmatch '^cargo 1\.100\.0(?: \([0-9a-f]+ \d{4}-\d{2}-\d{2}\))?$') {
+            throw "Unexpected Rust/Cargo version: $rustcVer / $cargoVer"
+          }
+          $rustcSha = (Get-FileHash -LiteralPath $rustcExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $cargoSha = (Get-FileHash -LiteralPath $cargoExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "rustc=$rustcVer sha256=$rustcSha"
+          Write-Output "cargo=$cargoVer sha256=$cargoSha"
+          $tcBin | Out-File $env:GITHUB_PATH -Append
+          & $cargoExe fetch --locked --manifest-path bridge/rust/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo fetch --locked failed with exit $LASTEXITCODE" }
+          git diff --quiet HEAD -- bridge/rust/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'bridge/rust/Cargo.lock changed during Rust provisioning' }
       - name: Provision pinned PowerShell
         run: |
           $ErrorActionPreference = 'Stop'

@@ -325,6 +325,630 @@ function Install-SpikeBrowser([string]$Root, [string]$Node, [string]$Source) {
     sha256 = (Get-FileHash -LiteralPath (Join-Path $cache $executable)).Hash.ToLowerInvariant(); lockSha256 = (Get-FileHash -LiteralPath $lock).Hash.ToLowerInvariant(); probeSha256 = (Get-FileHash -LiteralPath $probe).Hash.ToLowerInvariant()
     packageFiles = $packageSeal.files; packageSha256 = $packageSeal.sha256; cacheFiles = $cacheSeal.files; cacheSha256 = $cacheSeal.sha256 }
 }
+function Test-SpikeRelativeSubpath($Path, [string]$Label) {
+  if ($Path -isnot [string] -or [string]::IsNullOrWhiteSpace($Path) -or $Path.Trim() -cne $Path -or $Path -match '[\x00-\x1f]') {
+    throw "Invalid $Label path"
+  }
+  if ($Path.Contains(':') -or [IO.Path]::IsPathRooted($Path) -or $Path.StartsWith('/') -or $Path.StartsWith('\')) {
+    throw "$Label must be a relative path"
+  }
+  $invalidChars = [IO.Path]::GetInvalidFileNameChars()
+  $segments = $Path -split '[/\\]'
+  if (!$segments.Count) { throw "Invalid $Label path" }
+  foreach ($segment in $segments) {
+    if ([string]::IsNullOrWhiteSpace($segment) -or $segment.Trim() -cne $segment -or $segment -eq '.' -or $segment -eq '..' -or $segment.IndexOfAny($invalidChars) -ge 0) {
+      throw "Unsafe $Label path segment"
+    }
+  }
+  $segments -join '/'
+}
+function Assert-SpikeRegularPath($Path, [ValidateSet('File','Directory')][string]$Kind, [string]$Label) {
+  if ($Path -isnot [string] -or [string]::IsNullOrWhiteSpace($Path) -or $Path.Trim() -cne $Path -or $Path -match '[\x00-\x1f]') {
+    throw "Invalid $Label path"
+  }
+  if (![IO.Path]::IsPathFullyQualified($Path) -or $Path.StartsWith('\\') -or $Path.IndexOf(':', 2) -ge 0) {
+    throw "$Label must be a local absolute path"
+  }
+  if ($Path -match '(^|[\\/])\.\.?($|[\\/])') {
+    throw "Unsafe traversal in $Label path"
+  }
+  $resolved = [IO.Path]::GetFullPath($Path)
+  $root = [IO.Path]::GetPathRoot($resolved)
+  if ($root -cnotmatch '^[A-Za-z]:\\$') {
+    throw "$Label must reside on a local drive"
+  }
+  if ($resolved.Length -le $root.Length) { throw "$Label cannot be a drive root" }
+  $resolved = $resolved.TrimEnd('\','/')
+  $components = [Collections.Generic.List[string]]::new()
+  $components.Add($root)
+  $currentPath = $root.TrimEnd('\')
+  foreach ($segment in $resolved.Substring($root.Length).Split([char[]]@('\','/'))) {
+    if ([string]::IsNullOrWhiteSpace($segment) -or $segment -eq '.' -or $segment -eq '..') {
+      throw "Unsafe $Label path component"
+    }
+    $currentPath = "$currentPath\$segment"
+    $components.Add($currentPath)
+  }
+  for ($i = 0; $i -lt $components.Count; $i++) {
+    $componentPath = $components[$i]
+    $safePath = $componentPath -replace '(?i)([A-Z]:\\Users\\)[^\\]+', '$1[profile]'
+    $isLeaf = ($i -eq ($components.Count - 1))
+    $item = Get-Item -LiteralPath $componentPath -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      throw "Unsafe $Label path=$safePath reason=ReparsePoint"
+    }
+    if ($item.PSObject.Properties['LinkType'] -and $item.LinkType -in @('Junction','SymbolicLink')) {
+      throw "Unsafe $Label path=$safePath reason=ReparsePoint"
+    }
+    if (!$isLeaf) {
+      if (!$item.PSIsContainer) { throw "$Label ancestor=$safePath is not a directory" }
+    } elseif ($Kind -eq 'Directory') {
+      if (!$item.PSIsContainer) { throw "$Label path=$safePath is not a regular directory" }
+    } elseif ($item.PSIsContainer) {
+      throw "$Label path=$safePath is not a regular file"
+    }
+  }
+  $resolved
+}
+function Test-SpikeRustToolVersion($Value, [ValidateSet('rust','cargo')][string]$Tool, $Expected = $null, [bool]$HasExpected = $false) {
+  if ($Value -isnot [string] -or [string]::IsNullOrWhiteSpace($Value) -or $Value.Trim() -cne $Value) {
+    throw "Invalid $Tool version"
+  }
+  $prefix = if ($Tool -eq 'rust') { 'rustc' } else { 'cargo' }
+  $pattern = "^(?:$prefix )?1\.100\.0(?: \([0-9a-f]{7,40} \d{4}-\d{2}-\d{2}\))?$"
+  if ($Value -cnotmatch $pattern) {
+    throw "Unexpected $Tool version"
+  }
+  if ($HasExpected) {
+    if ($Expected -isnot [string] -or $Expected -cnotmatch $pattern) {
+      throw "Invalid expected $Tool version"
+    }
+    if ($Expected -cne '1.100.0' -and $Value -cne $Expected) {
+      throw "Mismatched $Tool version"
+    }
+  }
+  $Value
+}
+function Read-SpikeRustProof($Rust, $Result) {
+  if ($Rust -isnot [Collections.IDictionary]) { throw 'Missing controller Rust metadata' }
+  if ($Result -isnot [Collections.IDictionary]) { throw 'Missing child Rust proof' }
+  if (!$Rust.Contains('commit') -or $Rust['commit'] -isnot [string] -or $Rust['commit'] -cnotmatch '^[0-9a-f]{40}$') {
+    throw 'Invalid controller commit metadata'
+  }
+  if ($Result.Contains('commit') -and ($Result['commit'] -isnot [string] -or $Result['commit'] -cne $Rust['commit'])) {
+    throw 'Rust proof commit mismatch'
+  }
+  $resolvedTarget = Assert-SpikeRegularPath $Rust['target'] 'Directory' 'Rust target'
+  $targetPrefix = $resolvedTarget.TrimEnd('\') + '\'
+  $resolvedSource = Assert-SpikeRegularPath $Rust['source'] 'Directory' 'Rust source'
+  $sourcePrefix = $resolvedSource.TrimEnd('\') + '\'
+  $expectedManifest = Assert-SpikeRegularPath (Join-Path $resolvedSource 'bridge\rust\Cargo.toml') 'File' 'Rust manifest'
+  $expectedSrcPath = Assert-SpikeRegularPath (Join-Path $resolvedSource 'bridge\rust\tests\support\contract_server.rs') 'File' 'Rust contract-server source'
+  if ($Rust.Contains('manifestPath')) {
+    if ($Rust['manifestPath'] -isnot [string] -or $Rust['manifestPath'] -match '(^|[\\/])\.\.?($|[\\/])' -or ![IO.Path]::IsPathFullyQualified($Rust['manifestPath']) -or
+        ![string]::Equals([IO.Path]::GetFullPath($Rust['manifestPath']), $expectedManifest, [StringComparison]::OrdinalIgnoreCase)) {
+      throw 'Controller Rust manifest path mismatch'
+    }
+  }
+  if ($Rust.Contains('srcPath')) {
+    if ($Rust['srcPath'] -isnot [string] -or $Rust['srcPath'] -match '(^|[\\/])\.\.?($|[\\/])' -or ![IO.Path]::IsPathFullyQualified($Rust['srcPath']) -or
+        ![string]::Equals([IO.Path]::GetFullPath($Rust['srcPath']), $expectedSrcPath, [StringComparison]::OrdinalIgnoreCase)) {
+      throw 'Controller Rust source path mismatch'
+    }
+  }
+  if (!$Rust.Contains('buildLog') -or $Rust['buildLog'] -isnot [string] -or $Rust['buildLog'] -match '(^|[\\/])\.\.?($|[\\/])' -or
+      ![IO.Path]::IsPathFullyQualified($Rust['buildLog']) -or $Rust['buildLog'].StartsWith('\\') -or $Rust['buildLog'].IndexOf(':', 2) -ge 0) {
+    throw 'Invalid controller Rust build log path'
+  }
+  $candidateLog = [IO.Path]::GetFullPath($Rust['buildLog'])
+  if ($candidateLog.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Controller Rust build log cannot reside inside target'
+  }
+  if ($Rust.Contains('childRoot') -and $null -ne $Rust['childRoot']) {
+    $resolvedChildRoot = Assert-SpikeRegularPath $Rust['childRoot'] 'Directory' 'Rust child root'
+    if ($candidateLog.StartsWith($resolvedChildRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+      throw 'Controller Rust build log cannot reside inside childRoot'
+    }
+  }
+  if ($Rust.Contains('root') -and $null -ne $Rust['root']) {
+    $resolvedRoot = Assert-SpikeRegularPath $Rust['root'] 'Directory' 'Rust controller root'
+    if (!$candidateLog.StartsWith($resolvedRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+      throw 'Controller Rust build log escaped controller root'
+    }
+  }
+  $resolvedBuildLog = Assert-SpikeRegularPath $Rust['buildLog'] 'File' 'Rust build log'
+  $buildLogInfo = Get-Item -LiteralPath $resolvedBuildLog -Force
+  if ($buildLogInfo.Length -le 0 -or $buildLogInfo.Length -gt 16777216) {
+    throw 'Rust build log is empty or exceeds maximum bound'
+  }
+  if (!$Result.Contains('exitCode') -or ($Result['exitCode'] -isnot [int] -and $Result['exitCode'] -isnot [long]) -or $Result['exitCode'] -ne 0) {
+    throw 'Cargo proof did not report exitCode 0'
+  }
+  if (!$Result.Contains('targetFilesBefore') -or ($Result['targetFilesBefore'] -isnot [int] -and $Result['targetFilesBefore'] -isnot [long]) -or $Result['targetFilesBefore'] -ne 0) {
+    throw 'Cargo proof did not start from an empty target directory'
+  }
+  if (!$Result.Contains('sha256') -or $Result['sha256'] -isnot [string] -or $Result['sha256'] -cnotmatch '^[0-9a-fA-F]{64}$') {
+    throw 'Invalid Cargo executable SHA-256'
+  }
+  if (!$Result.Contains('versions') -or $Result['versions'] -isnot [Collections.IDictionary]) {
+    throw 'Missing Rust tool versions in proof'
+  }
+  if ($Rust.Contains('versions') -and $null -ne $Rust['versions'] -and $Rust['versions'] -isnot [Collections.IDictionary]) {
+    throw 'Invalid controller Rust versions metadata'
+  }
+  $hasExpectedRust = $false; $expectedRustVer = $null
+  if ($Rust.Contains('rustVersion')) { $hasExpectedRust = $true; $expectedRustVer = $Rust['rustVersion'] }
+  elseif ($Rust.Contains('versions') -and $null -ne $Rust['versions'] -and $Rust['versions'].Contains('rust')) { $hasExpectedRust = $true; $expectedRustVer = $Rust['versions']['rust'] }
+  $hasExpectedCargo = $false; $expectedCargoVer = $null
+  if ($Rust.Contains('cargoVersion')) { $hasExpectedCargo = $true; $expectedCargoVer = $Rust['cargoVersion'] }
+  elseif ($Rust.Contains('versions') -and $null -ne $Rust['versions'] -and $Rust['versions'].Contains('cargo')) { $hasExpectedCargo = $true; $expectedCargoVer = $Rust['versions']['cargo'] }
+  $rustVersion = Test-SpikeRustToolVersion $Result['versions']['rust'] 'rust' $expectedRustVer $hasExpectedRust
+  $cargoVersion = Test-SpikeRustToolVersion $Result['versions']['cargo'] 'cargo' $expectedCargoVer $hasExpectedCargo
+  $normalizedChildRel = Test-SpikeRelativeSubpath $Result['executable'] 'Cargo executable'
+  $candidateExe = [IO.Path]::GetFullPath((Join-Path $resolvedTarget $normalizedChildRel))
+  if (!$candidateExe.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase) -or $candidateExe.Length -le $targetPrefix.Length) {
+    throw 'Cargo executable escaped target directory'
+  }
+  $matchingArtifacts = [Collections.Generic.List[object]]::new()
+  $buildFinished = [Collections.Generic.List[object]]::new()
+  $lineCount = 0
+  $reader = [IO.StreamReader]::new($resolvedBuildLog, [Text.Encoding]::UTF8, $true)
+  try {
+    while ($null -ne ($line = $reader.ReadLine())) {
+      if ([string]::IsNullOrWhiteSpace($line)) { continue }
+      $lineCount++
+      if ($lineCount -gt 100000) { throw 'Rust build log exceeded maximum NDJSON line count' }
+      $entry = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate -ErrorAction Stop
+      if ($entry -isnot [Collections.IDictionary]) { throw 'Malformed Cargo NDJSON record' }
+      if ($entry['reason'] -is [string] -and $entry['reason'] -ceq 'build-finished') {
+        $buildFinished.Add($entry)
+      } elseif ($entry['reason'] -is [string] -and $entry['reason'] -ceq 'compiler-artifact' -and
+          $entry['target'] -is [Collections.IDictionary] -and $entry['target']['name'] -is [string] -and
+          $entry['target']['name'] -ceq 'contract-server') {
+        $matchingArtifacts.Add($entry)
+      }
+    }
+  } finally {
+    $reader.Dispose()
+  }
+  if ($lineCount -eq 0) { throw 'Rust build log contained no NDJSON records' }
+  if ($buildFinished.Count -gt 1) { throw 'Multiple Cargo build-finished records found' }
+  if ($buildFinished.Count -eq 1) {
+    $bf = $buildFinished[0]
+    if (!$bf.Contains('success') -or $bf['success'] -isnot [bool] -or !$bf['success']) {
+      throw 'Cargo build-finished did not succeed'
+    }
+  }
+  if ($matchingArtifacts.Count -ne 1) { throw 'Expected exactly one contract-server compiler-artifact' }
+  $artifact = $matchingArtifacts[0]
+  $targetMeta = $artifact['target']
+  if (!$targetMeta.Contains('kind') -or $targetMeta['kind'] -isnot [Collections.IList] -or $targetMeta['kind'].Count -ne 1 -or
+      $targetMeta['kind'][0] -isnot [string] -or $targetMeta['kind'][0] -cne 'test') {
+    throw 'Cargo artifact target kind is not test'
+  }
+  if ($targetMeta.Contains('test') -and ($targetMeta['test'] -isnot [bool] -or !$targetMeta['test'])) {
+    throw 'Cargo artifact target test flag is not true'
+  }
+  if (!$targetMeta.Contains('src_path') -or $targetMeta['src_path'] -isnot [string] -or
+      $targetMeta['src_path'] -match '(^|[\\/])\.\.?($|[\\/])' -or ![IO.Path]::IsPathFullyQualified($targetMeta['src_path'])) {
+    throw 'Invalid Cargo artifact src_path'
+  }
+  $artifactSrc = [IO.Path]::GetFullPath($targetMeta['src_path'])
+  if (![string]::Equals($artifactSrc, $expectedSrcPath, [StringComparison]::OrdinalIgnoreCase) -or
+      !$artifactSrc.StartsWith($sourcePrefix, [StringComparison]::OrdinalIgnoreCase) -or
+      [IO.Path]::GetRelativePath($resolvedSource, $artifactSrc).Replace('\', '/') -cne 'bridge/rust/tests/support/contract_server.rs') {
+    throw 'Cargo artifact src_path does not match verified contract_server.rs'
+  }
+  if ($artifact.Contains('manifest_path')) {
+    if ($artifact['manifest_path'] -isnot [string] -or $artifact['manifest_path'] -match '(^|[\\/])\.\.?($|[\\/])' -or
+        ![IO.Path]::IsPathFullyQualified($artifact['manifest_path'])) {
+      throw 'Invalid Cargo artifact manifest_path'
+    }
+    $artifactManifest = [IO.Path]::GetFullPath($artifact['manifest_path'])
+    if (![string]::Equals($artifactManifest, $expectedManifest, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetRelativePath($resolvedSource, $artifactManifest).Replace('\', '/') -cne 'bridge/rust/Cargo.toml') {
+      throw 'Cargo artifact manifest_path does not match verified Cargo.toml'
+    }
+  }
+  if (!$artifact.Contains('fresh') -or $artifact['fresh'] -isnot [bool] -or $artifact['fresh']) {
+    throw 'Cargo artifact was not compiled fresh=false'
+  }
+  if (!$artifact.Contains('executable') -or $artifact['executable'] -isnot [string] -or
+      [string]::IsNullOrWhiteSpace($artifact['executable']) -or $artifact['executable'] -match '[\x00-\x1f]' -or
+      $artifact['executable'] -match '(^|[\\/])\.\.?($|[\\/])' -or $artifact['executable'].IndexOf(':', 2) -ge 0 -or
+      ![IO.Path]::IsPathFullyQualified($artifact['executable']) -or $artifact['executable'].StartsWith('\\')) {
+    throw 'Invalid Cargo artifact executable path'
+  }
+  $artifactExe = [IO.Path]::GetFullPath($artifact['executable'])
+  if (!$artifactExe.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase) -or $artifactExe.Length -le $targetPrefix.Length) {
+    throw 'Cargo artifact executable escaped target directory'
+  }
+  if ($artifact.Contains('filenames')) {
+    if ($artifact['filenames'] -isnot [Collections.IList]) { throw 'Invalid Cargo artifact filenames' }
+    $matchedFilename = $false
+    foreach ($fn in $artifact['filenames']) {
+      if ($fn -is [string] -and ![string]::IsNullOrWhiteSpace($fn) -and $fn -notmatch '(^|[\\/])\.\.?($|[\\/])' -and
+          [IO.Path]::IsPathFullyQualified($fn) -and [string]::Equals([IO.Path]::GetFullPath($fn), $artifactExe, [StringComparison]::OrdinalIgnoreCase)) {
+        $matchedFilename = $true; break
+      }
+    }
+    if (!$matchedFilename) { throw 'Cargo artifact executable missing from filenames' }
+  }
+  $artifactRel = [IO.Path]::GetRelativePath($resolvedTarget, $artifactExe).Replace('\', '/')
+  if ($normalizedChildRel -cne $artifactRel -or ![string]::Equals($candidateExe, $artifactExe, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Cargo executable mismatch against verified build artifact'
+  }
+  $verifiedExe = Assert-SpikeRegularPath $candidateExe 'File' 'Rust executable'
+  if ((Get-Item -LiteralPath $verifiedExe -Force).Length -le 0) {
+    throw 'Rust executable file is empty'
+  }
+  $computedHash = (Get-FileHash -LiteralPath $verifiedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($computedHash -cnotmatch '^[0-9a-f]{64}$' -or $Result['sha256'].ToLowerInvariant() -cne $computedHash) {
+    throw 'Cargo executable SHA-256 mismatch'
+  }
+  [ordered]@{
+    exitCode = [int]$Result['exitCode']
+    targetFilesBefore = [int]$Result['targetFilesBefore']
+    executable = $artifactRel
+    sha256 = $computedHash
+    rustVersion = $rustVersion
+    cargoVersion = $cargoVersion
+  }
+}
+$script:spikeGitSelectors = @('GIT_DIR','GIT_COMMON_DIR','GIT_WORK_TREE','GIT_IMPLICIT_WORK_TREE',
+  'GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_QUARANTINE_PATH',
+  'GIT_NAMESPACE','GIT_PREFIX','GIT_SHALLOW_FILE','GIT_GRAFT_FILE','GIT_REPLACE_REF_BASE',
+  'GIT_NO_REPLACE_OBJECTS','GIT_CEILING_DIRECTORIES','GIT_DISCOVERY_ACROSS_FILESYSTEM')
+function Invoke-SpikeWithoutGitSelectors([scriptblock]$Action) {
+  $saved = @{}
+  foreach ($name in $script:spikeGitSelectors) {
+    if (Test-Path -LiteralPath "Env:$name") {
+      $saved[$name] = (Get-Item -LiteralPath "Env:$name").Value
+      Remove-Item -LiteralPath "Env:$name"
+    }
+  }
+  try {
+    & $Action
+  } finally {
+    foreach ($name in $script:spikeGitSelectors) {
+      if ($saved.ContainsKey($name)) { Set-Item -LiteralPath "Env:$name" -Value $saved[$name] }
+      else { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+    }
+  }
+}
+function Invoke-SpikeCleanGit([string]$RepoRoot, [string[]]$Arguments) {
+  Invoke-SpikeWithoutGitSelectors {
+    $output = & git -C $RepoRoot @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Clean git command failed: git $($Arguments -join ' ')" }
+    $output
+  }
+}
+function Resolve-SpikeRustToolchainSource {
+  $rustupHome = [Environment]::GetEnvironmentVariable('RUSTUP_HOME')
+  $candidate = $null
+  if (![string]::IsNullOrWhiteSpace($rustupHome)) {
+    $candidate = Join-Path $rustupHome 'toolchains\1.100.0-x86_64-pc-windows-msvc'
+  } else {
+    $rustcCmd = Get-Command rustc.exe -ErrorAction SilentlyContinue
+    if ($rustcCmd -and $rustcCmd.Source -match '[\\/]toolchains[\\/]1\.100\.0-x86_64-pc-windows-msvc[\\/]bin[\\/]rustc\.exe$') {
+      $candidate = Split-Path -Parent (Split-Path -Parent $rustcCmd.Source)
+    } else {
+      $userProfile = [Environment]::GetEnvironmentVariable('USERPROFILE')
+      if (![string]::IsNullOrWhiteSpace($userProfile)) {
+        $candidate = Join-Path $userProfile '.rustup\toolchains\1.100.0-x86_64-pc-windows-msvc'
+      }
+    }
+  }
+  $resolved = Assert-SpikeRegularPath $candidate 'Directory' 'Rust 1.100.0 toolchain'
+  $rustc = Assert-SpikeRegularPath (Join-Path $resolved 'bin\rustc.exe') 'File' 'Rust compiler'
+  $cargo = Assert-SpikeRegularPath (Join-Path $resolved 'bin\cargo.exe') 'File' 'Cargo binary'
+  $null = Assert-SpikeRegularPath (Join-Path $resolved 'lib') 'Directory' 'Rust toolchain lib'
+  Assert-SpikeSealed $rustc; Assert-SpikeSealed $cargo
+  $rustcVer = (& $rustc --version | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0) { throw 'Failed to query pinned rustc version' }
+  $cargoVer = (& $cargo --version | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0) { throw 'Failed to query pinned cargo version' }
+  $rustVersion = Test-SpikeRustToolVersion $rustcVer 'rust'
+  $cargoVersion = Test-SpikeRustToolVersion $cargoVer 'cargo'
+  @{ root = $resolved; rustc = $rustc; cargo = $cargo; rustVersion = $rustVersion; cargoVersion = $cargoVersion }
+}
+function Resolve-SpikeMsvcAndSdk([string]$VsInstallOverride = '', [string]$SdkRootOverride = '') {
+  $progFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+  $vsInstall = $VsInstallOverride
+  if ([string]::IsNullOrWhiteSpace($vsInstall)) {
+    if ([string]::IsNullOrWhiteSpace($progFilesX86)) { throw 'ProgramFiles(x86) is required for MSVC discovery' }
+    $vswhere = Assert-SpikeRegularPath (Join-Path $progFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe') 'File' 'Visual Studio Locator'
+    Assert-SpikeSealed $vswhere
+    $vsPaths = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Where-Object { ![string]::IsNullOrWhiteSpace($_) })
+    if ($LASTEXITCODE -ne 0 -or !$vsPaths.Count) { throw 'Missing x64 MSVC Visual Studio installation' }
+    $vsInstall = [string]$vsPaths[0].Trim()
+  }
+  $resolvedVs = Assert-SpikeRegularPath $vsInstall 'Directory' 'Visual Studio installation'
+  $msvcRoot = Assert-SpikeRegularPath (Join-Path $resolvedVs 'VC\Tools\MSVC') 'Directory' 'MSVC tools directory'
+  $vcVerDir = Get-ChildItem -LiteralPath $msvcRoot -Directory -Force | Where-Object Name -match '^\d+\.\d+\.\d+$' | Sort-Object { [version]$_.Name } | Select-Object -Last 1
+  if (!$vcVerDir) { throw 'Missing MSVC toolset version directory' }
+  $vcTools = Assert-SpikeRegularPath $vcVerDir.FullName 'Directory' 'MSVC version directory'
+  $vcBin = Assert-SpikeRegularPath (Join-Path $vcTools 'bin\Hostx64\x64') 'Directory' 'MSVC x64 bin'
+  $linker = Assert-SpikeRegularPath (Join-Path $vcBin 'link.exe') 'File' 'MSVC x64 linker'
+  Assert-SpikeSealed $linker
+  $vcInclude = Assert-SpikeRegularPath (Join-Path $vcTools 'include') 'Directory' 'MSVC include'
+  $vcLib = Assert-SpikeRegularPath (Join-Path $vcTools 'lib\x64') 'Directory' 'MSVC x64 lib'
+
+  $sdkCandidate = if (![string]::IsNullOrWhiteSpace($SdkRootOverride)) {
+    $SdkRootOverride
+  } else {
+    if ([string]::IsNullOrWhiteSpace($progFilesX86)) { throw 'ProgramFiles(x86) is required for Windows SDK discovery' }
+    Join-Path $progFilesX86 'Windows Kits\10'
+  }
+  $sdkRoot = Assert-SpikeRegularPath $sdkCandidate 'Directory' 'Windows SDK root'
+  $sdkLibRoot = Assert-SpikeRegularPath (Join-Path $sdkRoot 'Lib') 'Directory' 'Windows SDK Lib'
+  $sdkVerDir = Get-ChildItem -LiteralPath $sdkLibRoot -Directory -Force | Where-Object Name -match '^\d+\.\d+\.\d+\.\d+$' | Sort-Object { [version]$_.Name } | Select-Object -Last 1
+  if (!$sdkVerDir) { throw 'Missing Windows 10 SDK version directory' }
+  $sdkVersion = $sdkVerDir.Name
+  $sdkIncBase = Assert-SpikeRegularPath (Join-Path $sdkRoot "Include\$sdkVersion") 'Directory' 'Windows SDK Include'
+  $sdkIncludes = [Collections.Generic.List[string]]::new()
+  foreach ($sub in @('ucrt','shared','um')) {
+    $sdkIncludes.Add((Assert-SpikeRegularPath (Join-Path $sdkIncBase $sub) 'Directory' "Windows SDK Include $sub"))
+  }
+  foreach ($opt in @('winrt','cppwinrt')) {
+    $optPath = Join-Path $sdkIncBase $opt
+    if (Test-Path -LiteralPath $optPath) {
+      $sdkIncludes.Add((Assert-SpikeRegularPath $optPath 'Directory' "Windows SDK Include $opt"))
+    }
+  }
+  $sdkLibUcrt = Assert-SpikeRegularPath (Join-Path $sdkLibRoot "$sdkVersion\ucrt\x64") 'Directory' 'Windows SDK ucrt lib'
+  $sdkLibUm = Assert-SpikeRegularPath (Join-Path $sdkLibRoot "$sdkVersion\um\x64") 'Directory' 'Windows SDK um lib'
+  $kernelLib = Assert-SpikeRegularPath (Join-Path $sdkLibUm 'kernel32.lib') 'File' 'Windows SDK kernel32.lib'
+  Assert-SpikeSealed $kernelLib
+  @{
+    msvcVersion = $vcVerDir.Name; sdkVersion = $sdkVersion; vcBin = $vcBin; linker = $linker
+    linkerSha256 = (Get-FileHash -LiteralPath $linker -Algorithm SHA256).Hash.ToLowerInvariant()
+    include = (@($vcInclude) + @($sdkIncludes)) -join ';'
+    lib = (@($vcLib, $sdkLibUcrt, $sdkLibUm)) -join ';'
+  }
+}
+function Copy-SpikeRustToolchain([string]$SourceRoot, [string]$DestRoot) {
+  $null = New-Item -ItemType Directory -Path $DestRoot
+  foreach ($sub in @('bin','lib')) {
+    $srcDir = Assert-SpikeRegularPath (Join-Path $SourceRoot $sub) 'Directory' "Rust toolchain $sub"
+    Copy-Item -LiteralPath $srcDir -Destination $DestRoot -Recurse
+  }
+  foreach ($opt in @('libexec','etc')) {
+    $optDir = Join-Path $SourceRoot $opt
+    if (Test-Path -LiteralPath $optDir) {
+      $null = Assert-SpikeRegularPath $optDir 'Directory' "Rust toolchain $opt"
+      Copy-Item -LiteralPath $optDir -Destination $DestRoot -Recurse
+    }
+  }
+  foreach ($rel in @('bin\rustc.exe','bin\cargo.exe')) {
+    $srcFile = Join-Path $SourceRoot $rel
+    $dstFile = Assert-SpikeRegularPath (Join-Path $DestRoot $rel) 'File' "Copied $rel"
+    if ((Get-FileHash -LiteralPath $srcFile -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $dstFile -Algorithm SHA256).Hash) {
+      throw "Rust toolchain copy bytes differ for $rel"
+    }
+  }
+  $seal = Get-SpikeTreeSeal $DestRoot
+  @{ root = $DestRoot; rustc = (Join-Path $DestRoot 'bin\rustc.exe'); cargo = (Join-Path $DestRoot 'bin\cargo.exe'); files = $seal.files; sha256 = $seal.sha256 }
+}
+function Install-SpikeRust($Manifest, [string]$Source, [string]$Commit) {
+  if ($Manifest -isnot [Collections.IDictionary]) { throw 'Missing controller manifest for Rust installation' }
+  if ($Commit -isnot [string] -or $Commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid commit for Rust installation' }
+  $resolvedRoot = Assert-SpikeRegularPath $Manifest['root'] 'Directory' 'Rust controller root'
+  $resolvedChildRoot = Assert-SpikeRegularPath $Manifest['childRoot'] 'Directory' 'Rust child root'
+  $resolvedSource = Assert-SpikeRegularPath $Source 'Directory' 'Rust checkout source'
+  $null = Assert-SpikeRegularPath (Join-Path $resolvedSource 'bridge\rust\Cargo.toml') 'File' 'Rust source Cargo.toml'
+  $null = Assert-SpikeRegularPath (Join-Path $resolvedSource 'bridge\rust\Cargo.lock') 'File' 'Rust source Cargo.lock'
+  $null = Assert-SpikeRegularPath (Join-Path $resolvedSource 'bridge\rust\tests\support\contract_server.rs') 'File' 'Rust source contract_server.rs'
+
+  $targetDir = Join-Path $resolvedChildRoot 'target'
+  if ([IO.Directory]::Exists($targetDir) -or [IO.File]::Exists($targetDir) -or (Get-Item -LiteralPath $targetDir -Force -ErrorAction SilentlyContinue)) {
+    throw 'Rust target directory must not preexist before cold preparation'
+  }
+  $headCommit = (Invoke-SpikeCleanGit $resolvedSource @('rev-parse','HEAD') | Out-String).Trim()
+  if ($headCommit -cne $Commit) { throw 'Rust checkout HEAD does not match controller commit' }
+  $archiveEntries = [Collections.Generic.List[string]]::new()
+  $archiveEntries.Add('bridge/rust')
+  foreach ($extraPath in @('tests/fixtures','rust-toolchain.toml')) {
+    $null = Invoke-SpikeWithoutGitSelectors {
+      & git -C $resolvedSource cat-file -e "$Commit`:$extraPath" 2>$null
+      if ($LASTEXITCODE -eq 0) { $archiveEntries.Add($extraPath) }
+    }
+  }
+  if ($archiveEntries.Contains('rust-toolchain.toml')) {
+    $tcToml = (Invoke-SpikeCleanGit $resolvedSource @('show', "$Commit`:rust-toolchain.toml") | Out-String)
+    if ($tcToml -notmatch 'channel\s*=\s*"1\.100\.0"') { throw 'Committed rust-toolchain.toml does not pin 1.100.0' }
+  }
+  $toolchainInfo = Resolve-SpikeRustToolchainSource
+  $msvcInfo = Resolve-SpikeMsvcAndSdk
+  $sourceCargoEnv = [Environment]::GetEnvironmentVariable('CARGO_HOME')
+  $sourceCargoCandidate = if (![string]::IsNullOrWhiteSpace($sourceCargoEnv)) { $sourceCargoEnv } else { Join-Path ([Environment]::GetEnvironmentVariable('USERPROFILE')) '.cargo' }
+  $sourceCargoHome = Assert-SpikeRegularPath $sourceCargoCandidate 'Directory' 'Controller Cargo cache'
+
+  $rustRoot = Join-Path $resolvedRoot 'rust'
+  if (Test-Path -LiteralPath $rustRoot) { throw 'Rust controller directory already exists' }
+  $stagedSource = Join-Path $rustRoot 'source'
+  $toolchainDest = Join-Path $rustRoot 'toolchain'
+  $cargoHome = Join-Path $rustRoot 'cargo-home'
+  $vendorDir = Join-Path $cargoHome 'vendor'
+  $null = New-Item -ItemType Directory -Path $stagedSource,$cargoHome
+  $sid = if ($Manifest.Contains('sid')) { [string]$Manifest['sid'] } else { '' }
+  if (![string]::IsNullOrWhiteSpace($sid)) { Set-SpikeAcl $rustRoot $sid }
+  $tarFile = Join-Path $rustRoot 'source.tar'
+  try {
+    $null = Invoke-SpikeCleanGit $resolvedSource (@('archive','--format=tar','-o',$tarFile,$Commit,'--') + @($archiveEntries))
+    & "$env:SystemRoot\System32\tar.exe" -xf $tarFile -C $stagedSource
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to extract committed Rust source archive' }
+  } finally {
+    if (Test-Path -LiteralPath $tarFile) { Remove-Item -LiteralPath $tarFile -Force }
+  }
+  $stagedManifest = Assert-SpikeRegularPath (Join-Path $stagedSource 'bridge\rust\Cargo.toml') 'File' 'Staged Rust manifest'
+  $stagedLock = Assert-SpikeRegularPath (Join-Path $stagedSource 'bridge\rust\Cargo.lock') 'File' 'Staged Rust lockfile'
+  $stagedContract = Assert-SpikeRegularPath (Join-Path $stagedSource 'bridge\rust\tests\support\contract_server.rs') 'File' 'Staged contract_server.rs'
+  $toolchainCopy = Copy-SpikeRustToolchain $toolchainInfo.root $toolchainDest
+
+  $savedVendorEnv = @{}
+  foreach ($vk in @('CARGO_HOME','RUSTC','PATH')) {
+    if (Test-Path -LiteralPath "Env:$vk") { $savedVendorEnv[$vk] = (Get-Item -LiteralPath "Env:$vk").Value }
+  }
+  try {
+    Set-Item -LiteralPath 'Env:CARGO_HOME' -Value $sourceCargoHome
+    Set-Item -LiteralPath 'Env:RUSTC' -Value $toolchainCopy.rustc
+    Set-Item -LiteralPath 'Env:PATH' -Value "$([IO.Path]::GetDirectoryName($toolchainCopy.rustc));$($msvcInfo.vcBin);$env:SystemRoot\System32"
+    & $toolchainCopy.cargo vendor --offline --locked --manifest-path $stagedManifest $vendorDir 1>$null 2>"$rustRoot\cargo-vendor.stderr"
+    if ($LASTEXITCODE -ne 0) { throw "Offline Cargo vendoring failed with exit $LASTEXITCODE" }
+  } finally {
+    foreach ($vk in @('CARGO_HOME','RUSTC','PATH')) {
+      if ($savedVendorEnv.ContainsKey($vk)) { Set-Item -LiteralPath "Env:$vk" -Value $savedVendorEnv[$vk] }
+      else { Remove-Item -LiteralPath "Env:$vk" -ErrorAction SilentlyContinue }
+    }
+  }
+  if (!@(Get-ChildItem -LiteralPath $vendorDir -Directory -Force).Count) { throw 'Vendored Cargo directory is empty' }
+  $vendorFwd = $vendorDir.Replace('\', '/')
+  $configToml = @"
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "$vendorFwd"
+
+[net]
+offline = true
+"@
+  [IO.File]::WriteAllText((Join-Path $cargoHome 'config.toml'), $configToml, [Text.UTF8Encoding]::new($false))
+  [IO.File]::WriteAllText((Join-Path $cargoHome '.package-cache'), '', [Text.UTF8Encoding]::new($false))
+  foreach ($file in Get-ChildItem -LiteralPath $cargoHome -Recurse -File -Force) { $file.IsReadOnly = $true }
+
+  if (![string]::IsNullOrWhiteSpace($sid)) { Set-SpikeAcl $rustRoot $sid }
+  $sourceSeal = Get-SpikeTreeSeal $stagedSource
+  $cargoSeal = Get-SpikeTreeSeal $cargoHome
+
+  $null = New-Item -ItemType Directory -Path $targetDir
+  if (![string]::IsNullOrWhiteSpace($sid)) { Set-SpikeAcl $targetDir $sid 'Modify' }
+  $resolvedTarget = Assert-SpikeRegularPath $targetDir 'Directory' 'Rust target'
+  if (@(Get-ChildItem -LiteralPath $resolvedTarget -Force).Count -ne 0) { throw 'Rust target directory was not empty after creation' }
+
+  @{
+    root = $resolvedRoot; childRoot = $resolvedChildRoot; target = $resolvedTarget; source = $stagedSource
+    manifestPath = $stagedManifest; lockPath = $stagedLock; srcPath = $stagedContract
+    buildLog = (Join-Path $resolvedRoot 'Child-before.log'); commit = $Commit
+    toolchain = $toolchainCopy.root; rustc = $toolchainCopy.rustc; cargo = $toolchainCopy.cargo
+    cargoHome = $cargoHome; vcBin = $msvcInfo.vcBin; include = $msvcInfo.include; lib = $msvcInfo.lib
+    rustVersion = $toolchainInfo.rustVersion; cargoVersion = $toolchainInfo.cargoVersion
+    msvcVersion = $msvcInfo.msvcVersion; sdkVersion = $msvcInfo.sdkVersion
+    linker = $msvcInfo.linker; linkerSha256 = $msvcInfo.linkerSha256
+    sourceFiles = $sourceSeal.files; sourceSha256 = $sourceSeal.sha256
+    cargoHomeFiles = $cargoSeal.files; cargoHomeSha256 = $cargoSeal.sha256
+    toolchainFiles = $toolchainCopy.files; toolchainSha256 = $toolchainCopy.sha256
+  }
+}
+function Invoke-SpikeRustBuild($Rust) {
+  if ($Rust -isnot [Collections.IDictionary]) { throw 'Missing Rust build configuration' }
+  $resolvedSource = Assert-SpikeRegularPath $Rust['source'] 'Directory' 'Rust build source'
+  $resolvedTarget = Assert-SpikeRegularPath $Rust['target'] 'Directory' 'Rust build target'
+  $resolvedRustc = Assert-SpikeRegularPath $Rust['rustc'] 'File' 'Rust compiler'
+  $resolvedCargo = Assert-SpikeRegularPath $Rust['cargo'] 'File' 'Cargo binary'
+  $resolvedCargoHome = Assert-SpikeRegularPath $Rust['cargoHome'] 'Directory' 'Vendored CARGO_HOME'
+  $resolvedVcBin = Assert-SpikeRegularPath $Rust['vcBin'] 'Directory' 'MSVC x64 bin'
+  if ([string]::IsNullOrWhiteSpace([string]$Rust['include']) -or [string]::IsNullOrWhiteSpace([string]$Rust['lib'])) {
+    throw 'Missing MSVC/SDK INCLUDE or LIB environment'
+  }
+  $targetFilesBefore = @(Get-ChildItem -LiteralPath $resolvedTarget -Recurse -Force).Count
+  if ($targetFilesBefore -ne 0) { throw 'CARGO_TARGET_DIR is not empty before cold Rust link' }
+
+  $envKeys = @('RUSTC','CARGO_HOME','CARGO_TARGET_DIR','INCLUDE','LIB','PATH','RUSTUP_HOME','RUSTUP_TOOLCHAIN','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET_DIR')
+  $savedEnv = @{}
+  foreach ($k in $envKeys) {
+    if (Test-Path -LiteralPath "Env:$k") { $savedEnv[$k] = (Get-Item -LiteralPath "Env:$k").Value }
+  }
+  $foundExes = [Collections.Generic.List[string]]::new()
+  try {
+    Set-Item -LiteralPath 'Env:RUSTC' -Value $resolvedRustc
+    Set-Item -LiteralPath 'Env:CARGO_HOME' -Value $resolvedCargoHome
+    Set-Item -LiteralPath 'Env:CARGO_TARGET_DIR' -Value $resolvedTarget
+    Set-Item -LiteralPath 'Env:INCLUDE' -Value ([string]$Rust['include'])
+    Set-Item -LiteralPath 'Env:LIB' -Value ([string]$Rust['lib'])
+    Set-Item -LiteralPath 'Env:PATH' -Value "$([IO.Path]::GetDirectoryName($resolvedRustc));$resolvedVcBin;$env:SystemRoot\System32"
+    foreach ($clearKey in @('RUSTUP_HOME','RUSTUP_TOOLCHAIN','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET_DIR')) {
+      Remove-Item -LiteralPath "Env:$clearKey" -ErrorAction SilentlyContinue
+    }
+
+    $rustcVer = (& $resolvedRustc --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'Child rustc --version failed' }
+    $cargoVer = (& $resolvedCargo --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'Child cargo --version failed' }
+    $expectedRust = if ($Rust.Contains('rustVersion')) { $Rust['rustVersion'] } else { $null }
+    $expectedCargo = if ($Rust.Contains('cargoVersion')) { $Rust['cargoVersion'] } else { $null }
+    $rustVersion = Test-SpikeRustToolVersion $rustcVer 'rust' $expectedRust ($null -ne $expectedRust)
+    $cargoVersion = Test-SpikeRustToolVersion $cargoVer 'cargo' $expectedCargo ($null -ne $expectedCargo)
+
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $resolvedCargo
+    $psi.WorkingDirectory = $resolvedSource
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $false
+    foreach ($arg in @('test','--offline','--locked','--manifest-path','bridge/rust/Cargo.toml','--test','contract-server','--no-run','--message-format=json')) {
+      $psi.ArgumentList.Add($arg)
+    }
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    $started = $false
+    try {
+      $started = $proc.Start()
+      if (!$started) { throw 'Failed to start Cargo process' }
+      while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
+        [Console]::Out.WriteLine($line)
+        if ($line.Contains('"compiler-artifact"') -and $line.Contains('"contract-server"')) {
+          try {
+            $parsed = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate
+            if ($parsed -is [Collections.IDictionary] -and $parsed['reason'] -ceq 'compiler-artifact' -and
+                $parsed['target'] -is [Collections.IDictionary] -and $parsed['target']['name'] -ceq 'contract-server' -and
+                $parsed['executable'] -is [string]) {
+              $foundExes.Add($parsed['executable'])
+            }
+          } catch {}
+        }
+      }
+      [Console]::Out.Flush()
+      $proc.WaitForExit()
+      $cargoExit = $proc.ExitCode
+    } finally {
+      try {
+        if ($started -and !$proc.HasExited) {
+          $proc.Kill($true)
+          if (!$proc.WaitForExit(5000)) {
+            throw 'Owned Cargo process tree did not exit after termination'
+          }
+        }
+      } finally {
+        $proc.Dispose()
+      }
+    }
+    if ($cargoExit -ne 0) { throw "Cargo cold contract-server build failed with exit $cargoExit" }
+  } finally {
+    foreach ($k in $envKeys) {
+      if ($savedEnv.ContainsKey($k)) { Set-Item -LiteralPath "Env:$k" -Value $savedEnv[$k] }
+      else { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
+    }
+  }
+  if ($foundExes.Count -ne 1) { throw 'Cargo build did not emit exactly one contract-server executable' }
+  $exeFull = [IO.Path]::GetFullPath($foundExes[0])
+  $targetPrefix = $resolvedTarget.TrimEnd('\') + '\'
+  if (!$exeFull.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'Cargo emitted executable outside target directory' }
+  $verifiedExe = Assert-SpikeRegularPath $exeFull 'File' 'Built contract-server executable'
+  $relExe = [IO.Path]::GetRelativePath($resolvedTarget, $verifiedExe).Replace('\', '/')
+  $sha256 = (Get-FileHash -LiteralPath $verifiedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+  @{
+    exitCode = [int]$cargoExit
+    targetFilesBefore = [int]$targetFilesBefore
+    executable = $relExe
+    sha256 = $sha256
+    versions = @{
+      rust = $rustVersion
+      cargo = $cargoVersion
+    }
+  }
+}
 function Wait-SpikeFile([string]$Path, [int]$Seconds = 30) {
   $until = (Get-SpikeTick) + $Seconds * [Diagnostics.Stopwatch]::Frequency
   while (!(Test-Path -LiteralPath $Path)) { if ((Get-SpikeTick) -gt $until) { throw "Timed out waiting for $([IO.Path]::GetFileName($Path))" }; Start-Sleep -Milliseconds 50 }
@@ -392,6 +1016,7 @@ function Invoke-SpikeChild($Manifest, [string]$ChildStage) {
     $rows = @(& $Manifest.node $Manifest.browser.probe $Manifest.browser.executable)
     if ($LASTEXITCODE -ne 0 -or $rows.Count -ne 1 -or $rows[0].Length -gt 1024) { throw 'Standard-token Chromium headless probe failed' }
     $result.browser = $rows[0] | ConvertFrom-Json -AsHashtable -NoEnumerate
+    $result.rust = Invoke-SpikeRustBuild $Manifest.rust
   }
   $result.end = Get-SpikeTick
   Save-SpikeJson $result "$($Manifest.childRoot)\$ChildStage.json"
@@ -513,14 +1138,23 @@ function Invoke-SpikeRun {
       $manifest.adapters = $inventory.adapters
       Assert-SpikeManifest $manifest
     }
-    $commit = & git rev-parse HEAD
     if ($connectedPreparation) {
+      $commit = (Invoke-SpikeWithoutGitSelectors { & git rev-parse HEAD } | Out-String).Trim()
       if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$' -or $commit -cne $env:GITHUB_SHA) { throw 'Connected preparation checkout does not match the workflow commit' }
-      $manifest.browser = Install-SpikeBrowser $root $manifest.node (Split-Path -Parent $PSScriptRoot)
+      $sourceRoot = Split-Path -Parent $PSScriptRoot
+      $manifest.browser = Install-SpikeBrowser $root $manifest.node $sourceRoot
+      $manifest.rust = Install-SpikeRust $manifest $sourceRoot $commit
+    } else {
+      $commit = & git rev-parse HEAD
     }
     $manifest.address = (@(Resolve-DnsName github.com -Type A | Where-Object IPAddress | Select-Object -ExpandProperty IPAddress))[0]
     Save-SpikeJson $manifest "$root\manifest.json"
     foreach ($path in @($root,$scriptPath,$probe,"$root\manifest.json",$manifest.pwsh,$manifest.node)) { Assert-SpikeSealed $path }
+    if ($connectedPreparation) {
+      foreach ($rustPath in @($manifest.rust.source,$manifest.rust.toolchain,$manifest.rust.cargoHome,$manifest.rust.rustc,$manifest.rust.cargo,$manifest.rust.linker)) {
+        if ($rustPath) { Assert-SpikeSealed $rustPath }
+      }
+    }
     $proof.sources = @{ controller = $manifest.scriptHash; probe = $manifest.probeHash; commit = $commit }
     $proof.tools = @{ pwshPath = $manifest.pwsh; nodePath = $manifest.node; pwsh = (Get-FileHash $manifest.pwsh).Hash; node = (Get-FileHash $manifest.node).Hash; powershellVersion = $PSVersionTable.PSVersion.ToString(); nodeVersion = (& $manifest.node --version); image = $env:ImageVersion; frequency = [Diagnostics.Stopwatch]::Frequency }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$account", $secure)
@@ -556,10 +1190,27 @@ function Invoke-SpikeRun {
       if ($packageSeal.files -ne $browser.packageFiles -or $packageSeal.sha256 -cne $browser.packageSha256 -or $cacheSeal.files -ne $browser.cacheFiles -or $cacheSeal.sha256 -cne $browser.cacheSha256 -or
         (Get-FileHash -LiteralPath $browser.lock).Hash.ToLowerInvariant() -cne $browser.lockSha256 -or (Get-FileHash -LiteralPath "$sourceRoot\package-lock.json").Hash.ToLowerInvariant() -cne $browser.lockSha256 -or
         (Get-FileHash -LiteralPath $browser.probe).Hash.ToLowerInvariant() -cne $browser.probeSha256 -or (Get-FileHash -LiteralPath "$PSScriptRoot\ci-browser-probe.mjs").Hash.ToLowerInvariant() -cne $browser.probeSha256) { throw 'Chromium package, cache, lock or probe bytes drifted' }
+      $rust = $manifest.rust
+      if ($rust.sourceSha256) {
+        $rustSourceSeal = Get-SpikeTreeSeal $rust.source
+        $rustCargoSeal = Get-SpikeTreeSeal $rust.cargoHome
+        $rustToolchainSeal = Get-SpikeTreeSeal $rust.toolchain
+        if ($rustSourceSeal.files -ne $rust.sourceFiles -or $rustSourceSeal.sha256 -cne $rust.sourceSha256 -or
+            $rustCargoSeal.files -ne $rust.cargoHomeFiles -or $rustCargoSeal.sha256 -cne $rust.cargoHomeSha256 -or
+            $rustToolchainSeal.files -ne $rust.toolchainFiles -or $rustToolchainSeal.sha256 -cne $rust.toolchainSha256 -or
+            (Get-FileHash -LiteralPath $rust.linker).Hash.ToLowerInvariant() -cne $rust.linkerSha256) {
+          throw 'Rust staged source, toolchain, cargo-home or linker bytes drifted'
+        }
+      }
+      $rustProof = Read-SpikeRustProof $rust $result.rust
       $proof.before = @{ sid = $sid; pid = $baseline.Id; start = $result.start; end = $result.end; canaryDenied = $true; outputWritable = $true; profileWritable = $true
         probe = @{ connected = $true; loopback = $true }; versions = @{ powershell = $result.versions.powershell; node = $result.versions.node } }
       $proof.browser = @{ executable = Join-Path $browser.cache $browser.executable; sha256 = $browser.sha256; playwright = $browser.playwright; revision = $browser.revision; version = $browser.version; dom = $true; profilePrivate = $true
         packageFiles = $browser.packageFiles; packageSha256 = $browser.packageSha256; cacheFiles = $browser.cacheFiles; cacheSha256 = $browser.cacheSha256; lockSha256 = $browser.lockSha256; probeSha256 = $browser.probeSha256 }
+      $proof.rust = $rustProof
+      if ($rust.msvcVersion) {
+        $proof.tools += @{ rustVersion = $rustProof.rustVersion; cargoVersion = $rustProof.cargoVersion; msvcVersion = $rust.msvcVersion; sdkVersion = $rust.sdkVersion; linkerSha256 = $rust.linkerSha256; sourceSha256 = $rust.sourceSha256; cargoHomeSha256 = $rust.cargoHomeSha256; toolchainSha256 = $rust.toolchainSha256 }
+      }
     } else {
       $proof.before = Read-SpikeJson "$childRoot\before.json"
       $child = Start-SpikeMode $manifest 'Child' $credential 'during'
