@@ -535,6 +535,33 @@ if ($Focus -in @('all','FullSuite')) {
         }
       }
 
+      # 3.5 Invoke-T00FullSuite suppresses ci.ps1 stdout/stderr from return pipeline so Read-SpikeFullSuiteResult receives IDictionary
+      & {
+        $coDir = Join-Path $scratch.FullName 'child-stdout-test\checkout'
+        $outSuite = Join-Path $scratch.FullName 'child-stdout-test\full-suite-cold'
+        $tgtDir = Join-Path $scratch.FullName 'child-stdout-test\target'
+        $null = New-Item -ItemType Directory -Path "$coDir\scripts",$tgtDir -Force
+        @'
+param($Suite,$Output)
+Write-Output "noisy-stdout-$Suite-line-1"
+Write-Output "noisy-stdout-$Suite-line-2"
+[Console]::Error.WriteLine("noisy-stderr-$Suite")
+New-Item -ItemType Directory -Path $Output -Force | Out-Null
+$n = switch ($Suite) { 'core' { 10 } 'browser' { 3 } 'hardware' { 1 } }
+$p = 1..$n | ForEach-Object { @{ phase = "$Suite-$_"; seconds = 1.1; exitCode = 0; log = "$Suite-$_.log"; sha256 = ('a'*64) } }
+@{ suite = $Suite; sourceStable = $true; phases = @($p) } | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Output 'receipt.json')
+'@ | Set-Content "$coDir\scripts\ci.ps1"
+        $pwshExe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $summary = Invoke-T00FullSuite -CheckoutPath $coDir -OutputRoot $outSuite -PwshExe $pwshExe -TargetMode Cold -TargetDir $tgtDir
+        if ($summary -isnot [Collections.IDictionary]) {
+          throw "Invoke-T00FullSuite polluted return pipeline with $($summary.GetType().FullName)"
+        }
+        $verified = Read-SpikeFullSuiteResult $summary (Join-Path $scratch.FullName 'child-stdout-test') 'Cold'
+        if ($verified.phaseCount -ne 14 -or !$verified.allSourceStable) {
+          throw 'Read-SpikeFullSuiteResult failed on stdout-emitting ci.ps1'
+        }
+      }
+
       Write-Output 'PASS Round 3 FullSuite checks (offline VM host guards, connected-full-suite & disconnected-full-suite e2e)'
     } finally {
       $scratch.Delete($true)

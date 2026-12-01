@@ -228,8 +228,8 @@ function New-T00FullSuiteStaging {
   $null = New-Item -ItemType Directory -Path $sourceRef
   $tarFile = Join-Path $rRoot 'full-source.tar'
   try {
-    Invoke-SpikeWithoutGitSelectors { & $gitInfo.exe -C $rSource archive --format=tar -o $tarFile $Commit; if ($LASTEXITCODE -ne 0) { throw "git archive failed ($LASTEXITCODE)" } }
-    & "$env:SystemRoot\System32\tar.exe" -xf $tarFile -C $sourceRef
+    Invoke-SpikeWithoutGitSelectors { & $gitInfo.exe -C $rSource archive --format=tar -o $tarFile $Commit 1>$null; if ($LASTEXITCODE -ne 0) { throw "git archive failed ($LASTEXITCODE)" } }
+    & "$env:SystemRoot\System32\tar.exe" -xf $tarFile -C $sourceRef 1>$null
     if ($LASTEXITCODE -ne 0) { throw 'Failed to extract sealed reference source' }
   } finally { if (Test-Path -LiteralPath $tarFile) { Remove-Item -LiteralPath $tarFile -Force } }
   if (![string]::IsNullOrWhiteSpace($Sid)) { Set-SpikeAcl $sourceRef $Sid 'ReadAndExecute'; Set-SpikeAcl $bundlePath $Sid 'ReadAndExecute' }
@@ -312,7 +312,7 @@ function Initialize-T00ChildCheckout {
   $checkout = Join-Path $rChild 'checkout'
   if (Test-Path -LiteralPath $checkout) { throw "Child checkout already exists: $checkout" }
   Invoke-SpikeWithoutGitSelectors {
-    & $rGit clone --quiet --no-hardlinks $rBundle $checkout
+    & $rGit clone --quiet --no-hardlinks $rBundle $checkout 1>$null
     if ($LASTEXITCODE -ne 0) { throw "git clone from bundle failed ($LASTEXITCODE)" }
     $clonedHead = (& $rGit -C $checkout rev-parse HEAD | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $clonedHead -cne [string]$Staging['commit']) { throw "Cloned HEAD ($clonedHead) mismatch" }
@@ -390,8 +390,9 @@ function Invoke-T00FullSuite {
   try {
     foreach ($suite in @('core','browser','hardware')) {
       $suiteOut = Join-Path $resolvedOut "ci-$suite"
+      $runnerLog = Join-Path $resolvedOut "ci-$suite-runner.log"
       $sw = [Diagnostics.Stopwatch]::StartNew()
-      & $PwshExe -NoProfile -File $ciScript -Suite $suite -Output $suiteOut
+      & $PwshExe -NoProfile -File $ciScript -Suite $suite -Output $suiteOut 1> $runnerLog 2> "$runnerLog.stderr"
       $exitCode = $LASTEXITCODE; $sw.Stop()
       if ($exitCode -ne 0) { throw "scripts/ci.ps1 -Suite $suite failed with exit code $exitCode" }
       $receiptPath = Assert-SpikeRegularPath (Join-Path $suiteOut 'receipt.json') 'File' "$suite receipt.json"
@@ -441,6 +442,7 @@ function Test-T00FullSuitePrep {
     '{"packages":{"node_modules/playwright":{"version":"1.64.1","integrity":"sha512-AAAA"},"node_modules/playwright-core":{"version":"1.64.1"}}}' | Set-Content "$repo\package-lock.json"
     @'
 param($Suite,$Output)
+Write-Output "phase-stdout-$Suite"
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
 $n = switch ($Suite) { 'core' { 10 } 'browser' { 3 } 'hardware' { 1 } }
 $p = 1..$n | ForEach-Object { @{ phase = "$Suite-$_"; seconds = 1.5; exitCode = 0; log = "$Suite-$_.log"; sha256 = ('a'*64) } }
@@ -468,11 +470,11 @@ $p = 1..$n | ForEach-Object { @{ phase = "$Suite-$_"; seconds = 1.5; exitCode = 
     $badStaging = @{} + $staging; $badStaging['gitDir'] = Join-Path $scratch.FullName 'no-such-git'
     Assert-T00Red { New-T00ChildEnvironment -Staging $badStaging } 'missing tool dir fails clean env'
     $cold = Invoke-T00FullSuite -CheckoutPath $co.checkout -OutputRoot "$child\cold" -PwshExe $staging.pwsh -TargetMode Cold -TargetDir $cEnv.CARGO_TARGET_DIR
-    if ($cold.phaseCount -ne 14 -or !$cold.allSourceStable) { throw 'Cold full-suite parse failed' }
+    if ($cold -isnot [Collections.IDictionary] -or $cold.phaseCount -ne 14 -or !$cold.allSourceStable) { throw 'Cold full-suite parse failed' }
     Assert-T00Red { Invoke-T00FullSuite -CheckoutPath $co.checkout -OutputRoot "$child\warm-bad" -PwshExe $staging.pwsh -TargetMode Warm -TargetDir $cEnv.CARGO_TARGET_DIR } 'warm with empty target'
     'warm' | Set-Content "$($cEnv.CARGO_TARGET_DIR)\warm.bin"
     $warm = Invoke-T00FullSuite -CheckoutPath $co.checkout -OutputRoot "$child\warm" -PwshExe $staging.pwsh -TargetMode Warm -TargetDir $cEnv.CARGO_TARGET_DIR
-    if ($warm.phaseCount -ne 14 -or $warm.deltaVsBudgetSeconds -ge 0) { throw 'Warm full-suite parse failed' }
+    if ($warm -isnot [Collections.IDictionary] -or $warm.phaseCount -ne 14 -or $warm.deltaVsBudgetSeconds -ge 0) { throw 'Warm full-suite parse failed' }
     @{ pass = $true; verifiedFiles = $co.verifiedFiles; coldPhases = $cold.phaseCount; warmPhases = $warm.phaseCount }
   } finally {
     foreach ($k in @('GIT_DIR','GIT_WORK_TREE')) { if ($savedGit.ContainsKey($k)) { Set-Item "Env:$k" $savedGit[$k] } else { Remove-Item "Env:$k" -EA SilentlyContinue } }

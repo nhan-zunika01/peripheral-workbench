@@ -1090,18 +1090,26 @@ function Invoke-SpikeChild($Manifest, [string]$ChildStage) {
     $result.pid = $PID
     $result.versions = @{ powershell = $PSVersionTable.PSVersion.ToString(); node = (& $Manifest.node --version) }
     $checkoutInfo = Initialize-T00ChildCheckout -Staging $Manifest.fullSuiteStaging
+    if ($checkoutInfo -isnot [Collections.IDictionary]) { throw 'Initialize-T00ChildCheckout returned non-dictionary output' }
     $null = New-T00ChildEnvironment -Staging $Manifest.fullSuiteStaging -ChildRoot $Manifest.childRoot -Apply
     $result.checkout = $checkoutInfo
     $result.cargoTargetDir = $env:CARGO_TARGET_DIR
-    $result.coldFullSuite = Invoke-T00FullSuite -CheckoutPath $checkoutInfo.checkout -OutputRoot (Join-Path $Manifest.childRoot 'full-suite-cold') -PwshExe $Manifest.fullSuiteStaging.pwsh -TargetMode Cold -TargetDir $env:CARGO_TARGET_DIR -BudgetSeconds 70.0
-    $result.warmFullSuite = Invoke-T00FullSuite -CheckoutPath $checkoutInfo.checkout -OutputRoot (Join-Path $Manifest.childRoot 'full-suite-warm') -PwshExe $Manifest.fullSuiteStaging.pwsh -TargetMode Warm -TargetDir $env:CARGO_TARGET_DIR -BudgetSeconds 70.0
+    $coldSummary = Invoke-T00FullSuite -CheckoutPath $checkoutInfo.checkout -OutputRoot (Join-Path $Manifest.childRoot 'full-suite-cold') -PwshExe $Manifest.fullSuiteStaging.pwsh -TargetMode Cold -TargetDir $env:CARGO_TARGET_DIR -BudgetSeconds 70.0
+    if ($coldSummary -isnot [Collections.IDictionary]) { throw 'Cold Invoke-T00FullSuite returned non-dictionary output' }
+    $warmSummary = Invoke-T00FullSuite -CheckoutPath $checkoutInfo.checkout -OutputRoot (Join-Path $Manifest.childRoot 'full-suite-warm') -PwshExe $Manifest.fullSuiteStaging.pwsh -TargetMode Warm -TargetDir $env:CARGO_TARGET_DIR -BudgetSeconds 70.0
+    if ($warmSummary -isnot [Collections.IDictionary]) { throw 'Warm Invoke-T00FullSuite returned non-dictionary output' }
+    $result.coldFullSuite = $coldSummary
+    $result.warmFullSuite = $warmSummary
   } elseif ($Manifest.scenario -eq 'disconnected-full-suite' -and $ChildStage -eq 'during') {
     $result.pid = $PID
     $checkoutInfo = Initialize-T00ChildCheckout -Staging $Manifest.fullSuiteStaging
+    if ($checkoutInfo -isnot [Collections.IDictionary]) { throw 'Initialize-T00ChildCheckout returned non-dictionary output' }
     $null = New-T00ChildEnvironment -Staging $Manifest.fullSuiteStaging -ChildRoot $Manifest.childRoot -Apply
     $result.checkout = $checkoutInfo
     $result.cargoTargetDir = $env:CARGO_TARGET_DIR
-    $result.fullSuite = Invoke-T00FullSuite -CheckoutPath $checkoutInfo.checkout -OutputRoot (Join-Path $Manifest.childRoot 'full-suite-during') -PwshExe $Manifest.fullSuiteStaging.pwsh -TargetMode Cold -TargetDir $env:CARGO_TARGET_DIR -BudgetSeconds 70.0
+    $fullSummary = Invoke-T00FullSuite -CheckoutPath $checkoutInfo.checkout -OutputRoot (Join-Path $Manifest.childRoot 'full-suite-during') -PwshExe $Manifest.fullSuiteStaging.pwsh -TargetMode Cold -TargetDir $env:CARGO_TARGET_DIR -BudgetSeconds 70.0
+    if ($fullSummary -isnot [Collections.IDictionary]) { throw 'Disconnected Invoke-T00FullSuite returned non-dictionary output' }
+    $result.fullSuite = $fullSummary
   }
   $result.end = Get-SpikeTick
   Save-SpikeJson $result "$($Manifest.childRoot)\$ChildStage.json"
