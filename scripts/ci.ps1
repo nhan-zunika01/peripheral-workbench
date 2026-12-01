@@ -5,14 +5,14 @@ param([ValidateSet('core', 'browser', 'hardware')][string]$Suite = 'core',
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
-function Get-ContractExecutable([string[]]$Rows) {
+function Get-CargoExecutable([string[]]$Rows, [string]$Name, [string]$Kind) {
   $artifacts = @($Rows | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
-    $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'contract-server' -and $_.target.kind -contains 'test' -and $_.executable
+    $_.reason -ceq 'compiler-artifact' -and $_.target.name -ceq $Name -and $_.target.kind -ccontains $Kind -and $_.executable
   })
-  if ($artifacts.Count -ne 1) { throw 'Expected exactly one contract-server test artifact' }
+  if ($artifacts.Count -ne 1) { throw "Expected exactly one $Name $Kind artifact" }
   $executable = $artifacts[0].executable
   if (![IO.Path]::IsPathFullyQualified($executable) -or !(Test-Path -LiteralPath $executable -PathType Leaf)) {
-    throw 'Cargo contract-server executable is missing'
+    throw "Cargo $Name executable is missing"
   }
   return $executable
 }
@@ -26,9 +26,16 @@ function Invoke-Checked([string]$Executable, [string[]]$Arguments) {
 }
 
 function Get-Sources {
-  @(Invoke-Checked 'git' @('ls-files', '-c', '--others', '--exclude-standard') | Sort-Object -Unique | ForEach-Object {
+  $previousEncoding = [Console]::OutputEncoding
+  try {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $raw = Invoke-Checked 'git' @('ls-files', '-z', '-c', '--others', '--exclude-standard')
+  } finally { [Console]::OutputEncoding = $previousEncoding }
+  if ($raw -isnot [string] -or $raw.Length -lt 2 -or $raw[-1] -ne [char]0) { throw 'Git returned an invalid source list' }
+  $paths = $raw.Substring(0, $raw.Length - 1).Split([char]0)
+  [Collections.Generic.SortedSet[string]]::new($paths, [StringComparer]::Ordinal) | ForEach-Object {
     @{path = $_; sha256 = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()}
-  })
+  }
 }
 
 function Invoke-Phase([string]$Name, [string]$Executable, [string[]]$Arguments) {
@@ -44,7 +51,14 @@ function Invoke-Phase([string]$Name, [string]$Executable, [string[]]$Arguments) 
   if ($code -ne 0) { throw "$Name failed with exit code $code" }
 }
 
+$gitRepositorySelectors = @('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_IMPLICIT_WORK_TREE',
+  'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_QUARANTINE_PATH',
+  'GIT_NAMESPACE', 'GIT_PREFIX', 'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE', 'GIT_REPLACE_REF_BASE',
+  'GIT_NO_REPLACE_OBJECTS', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM')
 if ($MyInvocation.InvocationName -eq '.') { return }
+foreach ($selector in $gitRepositorySelectors) {
+  if (Test-Path -LiteralPath "Env:$selector") { throw "CI requires $selector to be unset to verify this checkout" }
+}
 Push-Location (Split-Path $PSScriptRoot)
 $server = $null
 $before = $null
@@ -69,16 +83,17 @@ try {
       Invoke-Phase 'cargo-fmt' 'cargo' @('fmt', '--manifest-path', 'bridge/rust/Cargo.toml', '--check')
       Invoke-Phase 'cargo-clippy' 'cargo' @('clippy', '--offline', '--locked', '--manifest-path', 'bridge/rust/Cargo.toml', '--all-targets', '--', '-D', 'warnings')
       Invoke-Phase 'cargo-test' 'cargo' @('test', '--offline', '--locked', '--manifest-path', 'bridge/rust/Cargo.toml')
-      Invoke-Phase 'cargo-release' 'cargo' @('build', '--offline', '--locked', '--release', '--manifest-path', 'bridge/rust/Cargo.toml', '--bin', 'razer-companion')
+      Invoke-Phase 'cargo-release' 'cargo' @('build', '--offline', '--locked', '--release', '--manifest-path', 'bridge/rust/Cargo.toml', '--bin', 'razer-companion', '--message-format=json')
+      $production = Get-CargoExecutable (Get-Content -LiteralPath (Join-Path $Output 'cargo-release.log')) 'razer-companion' 'bin'
+      Get-FileHash -LiteralPath $production | Select-Object Hash | ConvertTo-Json | Set-Content (Join-Path $Output 'production-binary.json')
       Invoke-Phase 'contract-build' 'cargo' @('test', '--offline', '--locked', '--manifest-path', 'bridge/rust/Cargo.toml', '--test', 'contract-server', '--no-run', '--message-format=json')
       # Cargo progress is kept in the separate stderr log.
       $rows = @(Get-Content (Join-Path $Output 'contract-build.log'))
-      $contract = Get-ContractExecutable $rows
+      $contract = Get-CargoExecutable $rows 'contract-server' 'test'
       @{sha256 = (Get-FileHash -LiteralPath $contract).Hash.ToLowerInvariant()} | ConvertTo-Json | Set-Content (Join-Path $Output 'contract-binary.json')
       Invoke-Phase 'differential' 'node' @('scripts/verify-companion-contract.mjs', '--candidate-test-server', $contract)
       Invoke-Phase 'launcher' 'node' @('scripts/verify-companion-launcher.mjs', '--candidate-test-server', $contract)
       Invoke-Phase 'frontend-build' 'npm' @('run', 'build')
-      Get-FileHash bridge/rust/target/release/razer-companion.exe | Select-Object Hash | ConvertTo-Json | Set-Content (Join-Path $Output 'production-binary.json')
     }
     'browser' {
       Invoke-Phase 'macro-storage' 'node' @('scripts/verify-macro-storage.mjs')
@@ -102,7 +117,7 @@ try {
   if ($null -ne $before) {
     $after = Get-Sources
     $after | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Output 'source-after.json')
-    $stable = ($before | ConvertTo-Json -Compress) -ceq ($after | ConvertTo-Json -Compress)
+    $stable = [string]::Equals(($before | ConvertTo-Json -Compress), ($after | ConvertTo-Json -Compress), [StringComparison]::Ordinal)
     @{suite = $Suite; sourceStable = $stable; phases = $phases.ToArray()} | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Output 'receipt.json')
     if (!$stable) { throw 'Source changed during CI verification' }
   }

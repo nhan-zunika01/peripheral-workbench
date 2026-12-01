@@ -1,13 +1,19 @@
 #requires -Version 7.5
 [CmdletBinding()]
 param([ValidateSet('Run','Supervisor','Watchdog','Monitor','Child')][string]$Mode = 'Run',
-  [ValidateSet('normal','supervisor-death','connected-preflight')][string]$Scenario = 'normal', [string]$State,
-  [ValidateSet('before','during','after')][string]$Stage = 'before', [string]$Output = 'test-results/t00-spike')
+  [ValidateSet('normal','supervisor-death','connected-preflight','connected-full-suite','disconnected-full-suite')][string]$Scenario = 'normal', [string]$State,
+  [ValidateSet('before','during','after')][string]$Stage = 'before', [string]$Output = 'test-results/t00-spike',
+  [switch]$AllowOfflineVm, [string]$OfflineVmReceipt = '', [ValidateRange(0,900)][int]$DisconnectSeconds = 0)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $script:spikeSource = $PSCommandPath
+$script:spikeContainmentSource = Join-Path $PSScriptRoot 't00-containment.ps1'
+if (Test-Path -LiteralPath $script:spikeContainmentSource) { . $script:spikeContainmentSource }
+$script:spikePrepSource = Join-Path $PSScriptRoot 't00-full-suite-prep.ps1'
+if (Test-Path -LiteralPath $script:spikePrepSource) { . $script:spikePrepSource }
 $script:spikeHandles = @{}
 $script:spikeAdapterHandles = @{}
+function Get-SpikeRunRoot { [Environment]::GetFolderPath('ProgramFiles') }
 function Get-SpikeTick { [Diagnostics.Stopwatch]::GetTimestamp() }
 function Get-SpikeSid { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
 function Test-SpikeProcess($Identity) {
@@ -25,13 +31,32 @@ function Read-SpikeJson([string]$Path, [switch]$NoEnumerate) { Get-Content -Lite
 function Get-SpikePlatform {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   @{ windows = $IsWindows; admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole('Administrators'); actions = $env:GITHUB_ACTIONS
-    runner = $env:RUNNER_ENVIRONMENT; workflow = $env:GITHUB_WORKFLOW; job = $env:GITHUB_JOB; temp = $env:RUNNER_TEMP; branch = $env:GITHUB_REF }
+    runner = $env:RUNNER_ENVIRONMENT; workflow = $env:GITHUB_WORKFLOW; job = $env:GITHUB_JOB; temp = $env:RUNNER_TEMP; branch = $env:GITHUB_REF
+    offlineVm = ($AllowOfflineVm.IsPresent -or ![string]::IsNullOrWhiteSpace($OfflineVmReceipt)); offlineVmFlag = $AllowOfflineVm.IsPresent; offlineVmReceipt = $OfflineVmReceipt }
 }
-function Assert-SpikeHost($Context, [bool]$ConnectedPreparation = $false) {
-  $branch = if ($ConnectedPreparation) { 'refs/heads/codex/t00-preflight' } else { 'refs/heads/codex/t00-offline-spike' }
+function Assert-SpikeHost($Context, [bool]$ConnectedPreparation = $false, [string]$ScenarioName = '') {
+  if ($Context.offlineVm) {
+    if (!$Context.windows -or !$Context.admin -or $Context.actions -ceq 'true' -or !$Context.offlineVmFlag -or [string]::IsNullOrWhiteSpace([string]$Context.offlineVmReceipt)) {
+      throw 'Invalid or unauthorized offline VM context'
+    }
+    $receiptPath = Assert-SpikeRegularPath ([string]$Context.offlineVmReceipt) 'File' 'Offline VM receipt'
+    $vm = Read-SpikeJson $receiptPath
+    if ($vm -isnot [Collections.IDictionary] -or $vm.schema -ne 1 -or $vm.disposableVm -ne $true -or
+        [string]::IsNullOrWhiteSpace([string]$vm.vmId) -or $vm.purpose -cne 't00-gate-c-offline-vm') {
+      throw 'Offline VM receipt failed validation'
+    }
+    return
+  }
+  $allowedBranches = if ($ScenarioName -eq 'connected-full-suite') {
+    @('refs/heads/codex/t00-gate-c','refs/heads/codex/t00-preflight')
+  } elseif ($ConnectedPreparation -or $ScenarioName -eq 'connected-preflight') {
+    @('refs/heads/codex/t00-preflight')
+  } else {
+    @('refs/heads/codex/t00-offline-spike','refs/heads/codex/t00-gate-c')
+  }
   if (!$Context.windows -or !$Context.admin -or $Context.actions -cne 'true' -or $Context.runner -cne 'github-hosted' -or
     $Context.workflow -cne 'T00 disconnect feasibility' -or $Context.job -cne 'spike' -or
-    $Context.branch -cne $branch -or $Context.temp -notmatch '^[A-Za-z]:\\[^\r\n]+$') { throw 'Restricted to the reviewed experimental GitHub-hosted Windows job' }
+    $Context.branch -cnotin $allowedBranches -or $Context.temp -notmatch '^[A-Za-z]:\\[^\r\n]+$') { throw 'Restricted to the reviewed experimental GitHub-hosted Windows job' }
 }
 function ConvertTo-SpikeAdapter($Adapter) {
   @{ guid = [string]$Adapter.InterfaceGuid; device = $Adapter.PnPDeviceID; index = $Adapter.ifIndex; admin = [string]$Adapter.AdminStatus; status = [string]$Adapter.Status
@@ -50,7 +75,7 @@ function Get-SpikeAdapterKey($Adapters, [bool]$IncludeIndex = $true) {
   (@($Adapters | Sort-Object guid | ForEach-Object { $index = if ($IncludeIndex) { "$($_.index)|$($_.identityProperties.interfaceIndex)" } else { '' }; "$(Get-SpikeAdapterIdentity $_)|$($_.admin)|$($_.identityProperties.interfaceAdminStatus)|$index" }) -join ';')
 }
 function Assert-SpikeManifest($Manifest) {
-  if ($Manifest.schema -ne 1 -or $Manifest.seconds -ne 15 -or !$Manifest.mainPid -or $Manifest.scriptHash -notmatch '^[a-f0-9]{64}$' -or !@($Manifest.adapters).Count) { throw 'Malformed recovery manifest' }
+  if ($Manifest.schema -ne 1 -or $Manifest.seconds -lt 15 -or $Manifest.seconds -gt 900 -or !$Manifest.mainPid -or $Manifest.scriptHash -notmatch '^[a-f0-9]{64}$' -or !@($Manifest.adapters).Count) { throw 'Malformed recovery manifest' }
   Assert-SpikeAdapters $Manifest.adapters
   if (!@($Manifest.adapters | Where-Object admin -eq 'Up').Count) { throw 'No enabled external adapter' }
 }
@@ -165,10 +190,22 @@ function Stop-SpikeChild($Child, [bool]$RequireCleanExit = $false) {
   if ($RequireCleanExit -and $process.WaitForExit(500)) { return $process.ExitCode -eq 0 }
   $process.Kill()
   if (!$process.WaitForExit(500)) { throw 'Process termination was not confirmed within 500ms' }
-  # shortcut: forced probe exit cannot prove descendant cleanup; keep NICs disabled until full Job Object containment exists.
   !$RequireCleanExit
 }
-function Wait-SpikeTick([long]$Deadline) { while ((Get-SpikeTick) -lt $Deadline) { Start-Sleep -Milliseconds 10 } }
+function Wait-SpikeTick([long]$Deadline, $Manifest = $null, $Arm = $null) {
+  while ((Get-SpikeTick) -lt $Deadline) {
+    if ($Manifest -and $Arm) {
+      if (!(Test-SpikeProcess $Arm.supervisor) -and !(Test-Path -LiteralPath "$($Manifest.root)\disabler-complete.json")) {
+        return 'supervisor-died-before-complete'
+      }
+      if ($Manifest.scenario -eq 'disconnected-full-suite' -and !(Test-SpikeProcess $Arm.child)) {
+        return 'child-exited'
+      }
+    }
+    Start-Sleep -Milliseconds 10
+  }
+  'deadline'
+}
 function Test-SpikeRelease($Manifest, $Arm) {
   try {
     if (!(Test-Path -LiteralPath "$($Manifest.root)\disabler-complete.json")) { return $false }
@@ -181,17 +218,45 @@ function Test-SpikeRelease($Manifest, $Arm) {
     $true
   } catch { $false }
 }
-function Invoke-SpikeRecovery($Manifest, $Arm, [string]$Receipt) {
+function Invoke-SpikeRecovery($Manifest, $Arm, [string]$Receipt, $ContainmentJob = $null) {
   Assert-SpikeManifest $Manifest; Assert-SpikeArm $Arm $Manifest
-  $result = @{ pass = $true; deadline = $Arm.deadline; childStopped = $false; supervisorStopped = $false; networkHeld = $false; errors = @(); after = $null }
-  Wait-SpikeTick $Arm.deadline
-  Save-SpikeJson @{ tick = (Get-SpikeTick); deadline = $Arm.deadline } "$($Manifest.root)\recovery-fence.json"
+  $result = @{ pass = $true; deadline = $Arm.deadline; trigger = 'deadline'; childStopped = $false; supervisorStopped = $false; networkHeld = $false; jobContainment = $null; errors = @(); after = $null }
+  $waitTrigger = Wait-SpikeTick $Arm.deadline $Manifest $Arm
+  if ($waitTrigger -is [string] -and ![string]::IsNullOrWhiteSpace($waitTrigger)) { $result.trigger = $waitTrigger }
+  Save-SpikeJson @{ tick = (Get-SpikeTick); deadline = $Arm.deadline; trigger = $result.trigger } "$($Manifest.root)\recovery-fence.json"
   $canRestore = $true
+  if ($result.trigger -eq 'supervisor-died-before-complete') {
+    $canRestore = $false
+    $result.errors += 'Supervisor exited before disabler-complete.json; adapter state cannot be verified'
+  }
   try {
     if (Test-SpikeProcess $Arm.supervisor) { $canRestore = $false; $result.errors += 'Disabler remained live at deadline; queued adapter work cannot be excluded' }
     $result.supervisorStopped = Stop-SpikeChild $Arm.supervisor
   } catch { $canRestore = $false; $result.errors += $_.Exception.Message }
   try { $result.childStopped = Stop-SpikeChild $Arm.child $true } catch { $canRestore = $false; $result.errors += $_.Exception.Message }
+  if ($null -ne $ContainmentJob) {
+    try {
+      $jobReceipt = Stop-T00ContainmentJob -Job $ContainmentJob -RequireForce:(!$result.childStopped)
+      $result.jobContainment = [ordered]@{
+        limits = $jobReceipt.limits
+        totalProcesses = $jobReceipt.totalProcesses
+        totalTerminatedProcesses = $jobReceipt.totalTerminatedProcesses
+        peakJobMemoryBytes = $jobReceipt.peakJobMemoryBytes
+        activeProcessesAfter = $jobReceipt.activeProcessesAfter
+        terminatedByJob = $jobReceipt.terminated
+        observedChildPids = $jobReceipt.observedChildPids
+        remainingPids = $jobReceipt.remainingPids
+        allExited = $jobReceipt.allExited
+      }
+      if ($jobReceipt.activeProcessesAfter -ne 0 -or !$jobReceipt.allExited) {
+        $canRestore = $false
+        $result.errors += "Win32 containment job retained live processes (active=$($jobReceipt.activeProcessesAfter), allExited=$($jobReceipt.allExited))"
+      }
+    } catch {
+      $canRestore = $false
+      $result.errors += $_.Exception.Message
+    }
+  }
   if ($result.childStopped -ne $true -or $result.supervisorStopped -ne $true) { $canRestore = $false }
   if (!(Test-SpikeRelease $Manifest $Arm)) { $canRestore = $false; $result.errors += 'No valid completed-disabler receipt; pending disable operations cannot be excluded' }
   if (!$canRestore) {
@@ -963,7 +1028,11 @@ function Wait-SpikeProbeRelease($Manifest, $Arm) {
   $false
 }
 function Start-SpikeMode($Manifest, [string]$ChildMode, [pscredential]$Credential, [string]$ChildStage = 'before') {
-  $options = @{ FilePath = $Manifest.pwsh; ArgumentList = @('-NoProfile','-File',"`"$($Manifest.script)`"",'-Mode',$ChildMode,'-State',"`"$($Manifest.root)\manifest.json`"",'-Stage',$ChildStage); WorkingDirectory = $Manifest.root; WindowStyle = 'Hidden'; PassThru = $true }
+  $argList = @('-NoProfile','-File',"`"$($Manifest.script)`"",'-Mode',$ChildMode,'-State',"`"$($Manifest.root)\manifest.json`"",'-Stage',$ChildStage)
+  if ($ChildMode -in @('Supervisor','Monitor') -and $Manifest.offlineVmFlag) {
+    $argList += @('-AllowOfflineVm','-OfflineVmReceipt',"`"$($Manifest.offlineVmReceipt)`"")
+  }
+  $options = @{ FilePath = $Manifest.pwsh; ArgumentList = $argList; WorkingDirectory = $Manifest.root; WindowStyle = 'Hidden'; PassThru = $true }
   $logRoot = $Manifest.root
   $options.RedirectStandardOutput = "$logRoot\$ChildMode-$ChildStage.log"; $options.RedirectStandardError = "$logRoot\$ChildMode-$ChildStage.stderr"
   if ($Credential) {
@@ -1017,6 +1086,22 @@ function Invoke-SpikeChild($Manifest, [string]$ChildStage) {
     if ($LASTEXITCODE -ne 0 -or $rows.Count -ne 1 -or $rows[0].Length -gt 1024) { throw 'Standard-token Chromium headless probe failed' }
     $result.browser = $rows[0] | ConvertFrom-Json -AsHashtable -NoEnumerate
     $result.rust = Invoke-SpikeRustBuild $Manifest.rust
+  } elseif ($Manifest.scenario -eq 'connected-full-suite' -and $ChildStage -eq 'before') {
+    $result.pid = $PID
+    $result.versions = @{ powershell = $PSVersionTable.PSVersion.ToString(); node = (& $Manifest.node --version) }
+    $checkoutInfo = Initialize-T00ChildCheckout -Staging $Manifest.fullSuiteStaging
+    $null = New-T00ChildEnvironment -Staging $Manifest.fullSuiteStaging -ChildRoot $Manifest.childRoot -Apply
+    $result.checkout = $checkoutInfo
+    $result.cargoTargetDir = $env:CARGO_TARGET_DIR
+    $result.coldFullSuite = Invoke-T00FullSuite -CheckoutPath $checkoutInfo.checkout -OutputRoot (Join-Path $Manifest.childRoot 'full-suite-cold') -PwshExe $Manifest.fullSuiteStaging.pwsh -TargetMode Cold -TargetDir $env:CARGO_TARGET_DIR -BudgetSeconds 70.0
+    $result.warmFullSuite = Invoke-T00FullSuite -CheckoutPath $checkoutInfo.checkout -OutputRoot (Join-Path $Manifest.childRoot 'full-suite-warm') -PwshExe $Manifest.fullSuiteStaging.pwsh -TargetMode Warm -TargetDir $env:CARGO_TARGET_DIR -BudgetSeconds 70.0
+  } elseif ($Manifest.scenario -eq 'disconnected-full-suite' -and $ChildStage -eq 'during') {
+    $result.pid = $PID
+    $checkoutInfo = Initialize-T00ChildCheckout -Staging $Manifest.fullSuiteStaging
+    $null = New-T00ChildEnvironment -Staging $Manifest.fullSuiteStaging -ChildRoot $Manifest.childRoot -Apply
+    $result.checkout = $checkoutInfo
+    $result.cargoTargetDir = $env:CARGO_TARGET_DIR
+    $result.fullSuite = Invoke-T00FullSuite -CheckoutPath $checkoutInfo.checkout -OutputRoot (Join-Path $Manifest.childRoot 'full-suite-during') -PwshExe $Manifest.fullSuiteStaging.pwsh -TargetMode Cold -TargetDir $env:CARGO_TARGET_DIR -BudgetSeconds 70.0
   }
   $result.end = Get-SpikeTick
   Save-SpikeJson $result "$($Manifest.childRoot)\$ChildStage.json"
@@ -1026,6 +1111,14 @@ function Invoke-SpikeWatchdog($Manifest) {
   Assert-SpikeManifest $Manifest
   foreach ($path in @($Manifest.root,$script:spikeSource,$State,$Manifest.pwsh,$Manifest.node)) { Assert-SpikeSealed $path $Manifest.controllerSid }
   if ($script:spikeSource -cne $Manifest.script -or (Get-FileHash $script:spikeSource).Hash.ToLowerInvariant() -cne $Manifest.scriptHash) { throw 'Recovery script identity mismatch' }
+  if ($Manifest.containmentScript) {
+    Assert-SpikeSealed $Manifest.containmentScript $Manifest.controllerSid
+    if ((Get-FileHash $Manifest.containmentScript).Hash.ToLowerInvariant() -cne $Manifest.containmentHash) { throw 'Containment module identity mismatch' }
+  }
+  if ($Manifest.prepScript) {
+    Assert-SpikeSealed $Manifest.prepScript $Manifest.controllerSid
+    if ((Get-FileHash $Manifest.prepScript).Hash.ToLowerInvariant() -cne $Manifest.prepHash) { throw 'Full-suite prep module identity mismatch' }
+  }
   $trackingNames = @(Get-ChildItem Env: | Where-Object { $_.Name -match '^(GITHUB_|ACTIONS_|RUNNER_TRACKING_ID$)' -and $_.Name -cne 'ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE' } | Select-Object -ExpandProperty Name); $trackingAbsent = !$trackingNames.Count # The runner action archive cache is not a tracking marker.
   $ancestors = @(); $ancestor = $PID
   while ($ancestor -gt 0) { $row = Get-CimInstance Win32_Process -Filter "ProcessId=$ancestor"; if (!$row) { break }; $ancestors += $ancestor; $ancestor = $row.ParentProcessId; if ($ancestor -in $ancestors) { throw 'Cyclic process ancestry' } }
@@ -1049,19 +1142,29 @@ function Invoke-SpikeWatchdog($Manifest) {
   Save-SpikeJson $ack "$($Manifest.root)\ack.json"
   $arm = Wait-SpikeFile "$($Manifest.root)\arm.json" 60
   Assert-SpikeArm $arm $Manifest
-  Save-SpikeJson @{ deadline = $arm.deadline; tick = (Get-SpikeTick) } "$($Manifest.root)\armed.json"
-  $recovery = Invoke-SpikeRecovery $Manifest $arm "$($Manifest.root)\recovery.json"
-  if (!$recovery.pass) { throw 'Watchdog recovery failed; the spike is NO-GO' }
+  $containmentJob = $null
+  try {
+    $activeProcLimit = if ($Manifest.activeProcessLimit) { [int]$Manifest.activeProcessLimit } else { 128 }
+    $jobMemLimit = if ($Manifest.jobMemoryLimitBytes) { [int64]$Manifest.jobMemoryLimitBytes } else { [int64]6442450944 }
+    $containmentJob = New-T00ContainmentJob -Identity $arm.child -ActiveProcessLimit $activeProcLimit -JobMemoryLimitBytes $jobMemLimit
+    if (!$containmentJob -or $containmentJob.isProcessInJob -ne $true) { throw 'Child process could not be confirmed inside Win32 containment Job Object' }
+    Save-SpikeJson @{ deadline = $arm.deadline; tick = (Get-SpikeTick); containment = @{ targetPid = $containmentJob.targetPid; isProcessInJob = $containmentJob.isProcessInJob; limits = $containmentJob.limits } } "$($Manifest.root)\armed.json"
+    $recovery = Invoke-SpikeRecovery $Manifest $arm "$($Manifest.root)\recovery.json" $containmentJob
+    if (!$recovery.pass) { throw 'Watchdog recovery failed; the spike is NO-GO' }
+  } finally {
+    if ($containmentJob) { Close-T00ContainmentJob -Job $containmentJob }
+  }
 }
 function Invoke-SpikeMonitor($Manifest) {
-  Assert-SpikeHost (Get-SpikePlatform)
+  Assert-SpikeHost (Get-SpikePlatform) $false $Manifest.scenario
   Save-SpikeJson @{ pid = $PID } "$($Manifest.root)\monitor-ready.json"
   $arm = Wait-SpikeFile "$($Manifest.root)\arm.json" 60
   $timeline = @{ samples = @(); error = $null; complete = $false }
   while ((Get-SpikeTick) -lt ($arm.deadline - [Diagnostics.Stopwatch]::Frequency / 4)) {
+    if (Test-Path -LiteralPath "$($Manifest.root)\recovery-fence.json") { break }
     try {
       $snapshot = Get-SpikeInventory
-      if (Test-Path "$($Manifest.root)\release.json") { Assert-SpikeSnapshot $Manifest $snapshot $true; $snapshot.isolated = $true }
+      if ((Test-Path -LiteralPath "$($Manifest.root)\release.json") -and !(Test-Path -LiteralPath "$($Manifest.root)\recovery-fence.json")) { Assert-SpikeSnapshot $Manifest $snapshot $true; $snapshot.isolated = $true }
       $timeline.samples += $snapshot
     } catch { $timeline.error = $_.Exception.Message }
     Save-SpikeJson $timeline "$($Manifest.root)\timeline.json"
@@ -1074,13 +1177,13 @@ function Assert-SpikeDisableWindow($Manifest, $Arm) {
   if ((Test-Path "$($Manifest.root)\recovery-fence.json") -or (Get-SpikeTick) -ge $Arm.deadline) { throw 'Recovery fenced further adapter disable operations' }
 }
 function Invoke-SpikeSupervisor($Manifest) {
-  Assert-SpikeHost (Get-SpikePlatform)
+  Assert-SpikeHost (Get-SpikePlatform) $false $Manifest.scenario
   $ack = Wait-SpikeFile "$($Manifest.root)\ack.json"
   Assert-SpikeAck $ack $Manifest
   if (!(Get-Process -Id $ack.pid -ErrorAction SilentlyContinue)) { throw 'Watchdog exited before arm' }
   $child = Read-SpikeJson "$($Manifest.root)\child.json"
   $tick = Get-SpikeTick
-  $arm = @{ tick = $tick; deadline = $tick + 15 * [Diagnostics.Stopwatch]::Frequency; child = $child; supervisor = (Read-SpikeJson "$($Manifest.root)\supervisor.json") }
+  $arm = @{ tick = $tick; deadline = $tick + [int64]$Manifest.seconds * [Diagnostics.Stopwatch]::Frequency; child = $child; supervisor = (Read-SpikeJson "$($Manifest.root)\supervisor.json") }
   Save-SpikeJson $arm "$($Manifest.root)\arm.json"
   $armed = Wait-SpikeFile "$($Manifest.root)\armed.json" 5
   if ($armed.deadline -ne $arm.deadline) { throw 'Watchdog did not arm exact deadline' }
@@ -1092,21 +1195,95 @@ function Invoke-SpikeSupervisor($Manifest) {
   Save-SpikeJson $disabled "$($Manifest.root)\release.json"
   if ($Manifest.scenario -eq 'supervisor-death') { Save-SpikeJson @{ pid = $PID; tick = (Get-SpikeTick); reason = 'deliberate-supervisor-death' } "$($Manifest.root)\death.json"; Stop-Process -Id $PID -Force }
 }
+function Read-SpikeFullSuiteResult($Summary, [string]$ChildRoot, [string]$ExpectedMode = '') {
+  if ($Summary -isnot [Collections.IDictionary]) { throw 'Missing full-suite summary' }
+  if ($ExpectedMode -and $Summary.targetMode -cne $ExpectedMode) { throw "Unexpected full-suite targetMode: $($Summary.targetMode)" }
+  if ($Summary.phaseCount -ne 14 -or $Summary.allSourceStable -ne $true -or @($Summary.phases).Count -ne 14) {
+    throw 'Full-suite summary did not establish 14 passing phases with allSourceStable=true'
+  }
+  $resolvedChild = Assert-SpikeRegularPath $ChildRoot 'Directory' 'Full-suite childRoot'
+  $childPrefix = $resolvedChild.TrimEnd('\') + '\'
+  if ($Summary.receipts -isnot [Collections.IDictionary]) { throw 'Missing full-suite suite receipts' }
+  $observedPhases = 0
+  $verifiedReceipts = [ordered]@{}
+  foreach ($pair in @(@('core',10),@('browser',3),@('hardware',1))) {
+    $suiteName = $pair[0]; $expectedCount = $pair[1]
+    if (!$Summary.receipts.Contains($suiteName)) { throw "Missing receipt path for suite $suiteName" }
+    $rPath = Assert-SpikeRegularPath ([string]$Summary.receipts[$suiteName]) 'File' "$suiteName receipt.json"
+    if (!$rPath.StartsWith($childPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw "$suiteName receipt escaped childRoot" }
+    $suiteReceipt = Read-SpikeJson $rPath -NoEnumerate
+    if ($suiteReceipt.suite -cne $suiteName -or $suiteReceipt.sourceStable -isnot [bool] -or !$suiteReceipt.sourceStable) {
+      throw "Suite $suiteName receipt reported unstable source or suite mismatch"
+    }
+    $sPhases = @($suiteReceipt.phases)
+    if ($sPhases.Count -ne $expectedCount) { throw "Suite $suiteName reported $($sPhases.Count) phases (expected $expectedCount)" }
+    foreach ($p in $sPhases) {
+      if ($p.exitCode -ne 0) { throw "Suite $suiteName phase $($p.phase) failed with exit $($p.exitCode)" }
+      $observedPhases++
+    }
+    $verifiedReceipts[$suiteName] = $rPath
+  }
+  if ($observedPhases -ne 14) { throw "Verified suite receipts total $observedPhases phases (expected 14)" }
+  [ordered]@{
+    schema = 1
+    targetMode = [string]$Summary.targetMode
+    budgetSeconds = [double]$Summary.budgetSeconds
+    grandTotalSeconds = [double]$Summary.grandTotalSeconds
+    phaseSumSeconds = [double]$Summary.phaseSumSeconds
+    deltaVsBudgetSeconds = [double]$Summary.deltaVsBudgetSeconds
+    withinBudget = [bool]$Summary.withinBudget
+    allSourceStable = $true
+    phaseCount = $observedPhases
+    suiteTotals = $Summary.suiteTotals
+    phases = @($Summary.phases)
+    receipts = $verifiedReceipts
+  }
+}
+function Export-SpikeFullSuiteLogs($Summary, [string]$DestDir, $Manifest, [string]$Root) {
+  if ($Summary -isnot [Collections.IDictionary] -or $Summary.receipts -isnot [Collections.IDictionary]) { return }
+  foreach ($suiteName in @('core','browser','hardware')) {
+    if (!$Summary.receipts.Contains($suiteName)) { continue }
+    $suiteDir = Split-Path -Parent ([string]$Summary.receipts[$suiteName])
+    if (!(Test-Path -LiteralPath $suiteDir)) { continue }
+    $outSuiteDir = Join-Path $DestDir "ci-$suiteName"
+    if (!(Test-Path -LiteralPath $outSuiteDir)) { $null = New-Item -ItemType Directory -Path $outSuiteDir -Force }
+    foreach ($file in Get-ChildItem -LiteralPath $suiteDir -File -ErrorAction SilentlyContinue) {
+      if ($file.Extension -in @('.log','.stderr','.json')) {
+        $raw = Get-Content -LiteralPath $file.FullName -Raw
+        Protect-SpikeEvidence $raw $Manifest $Root -PlainText | Set-Content -LiteralPath (Join-Path $outSuiteDir $file.Name)
+      }
+    }
+  }
+}
 function Invoke-SpikeRun {
-  $connectedPreparation = $Scenario -eq 'connected-preflight'
-  Assert-SpikeHost (Get-SpikePlatform) $connectedPreparation
+  $platform = Get-SpikePlatform
+  $isConnectedPreflight = $Scenario -eq 'connected-preflight'
+  $isConnectedFullSuite = $Scenario -eq 'connected-full-suite'
+  $isDisconnectedFullSuite = $Scenario -eq 'disconnected-full-suite'
+  $isConnectedOnly = $isConnectedPreflight -or $isConnectedFullSuite
+  $usesFullSuite = $isConnectedFullSuite -or $isDisconnectedFullSuite
+  Assert-SpikeHost $platform $isConnectedOnly $Scenario
   $Output = [IO.Path]::GetFullPath($Output)
   if (Test-Path -LiteralPath $Output) { throw 'Evidence output must be new' }
   New-Item -ItemType Directory -Path $Output | Out-Null
   $proof = @{ scenario = $Scenario; pass = $false; limitation = '15-second guest NIC feasibility only; VM loss means no proof; T00 remains open.' }
   $receiptName = 'proof.json'
-  if ($connectedPreparation) {
+  if ($isConnectedPreflight) {
     $receiptName = 'connected-preparation.json'
     $proof.schema = 1
     $proof.kind = 'connected-preparation'
     $proof.limitation = 'Connected standard-user PowerShell, Node and Chromium headless shell preparation only. T00 remains open.'
+  } elseif ($isConnectedFullSuite) {
+    $receiptName = 'connected-full-suite.json'
+    $proof.schema = 1
+    $proof.kind = 'connected-full-suite'
+    $proof.limitation = 'Connected standard-user full 14-phase Cold+Warm run only (no NIC disconnect). T00 remains open until 2-VM disconnected proof passes.'
+  } elseif ($isDisconnectedFullSuite) {
+    $proof.schema = 1
+    $proof.kind = 'disconnected-full-suite'
+    $proof.limitation = if ($platform.offlineVm) { 'Clean offline VM full 14-phase disconnected run with Win32 Job containment.' } else { 'Hosted disconnected full 14-phase run.' }
   }
-  $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ("T00-" + [guid]::NewGuid().ToString('N'))
+  $root = Join-Path (Get-SpikeRunRoot) ("T00-" + [guid]::NewGuid().ToString('N'))
   $account = 't00' + [guid]::NewGuid().ToString('N').Substring(0,12); $task = "T00-$account"
   $created = $false; $registered = $false; $manifest = $null; $child = $null; $tools = $null; $owned = [Collections.Generic.List[object]]::new()
   try {
@@ -1125,45 +1302,57 @@ function Invoke-SpikeRun {
     Set-SpikeAcl $root $sid
     $childRoot = Join-Path $root 'child'; New-Item -ItemType Directory -Path $childRoot | Out-Null; Set-SpikeAcl $childRoot $sid 'Modify'
     $scriptPath = Join-Path $root 'controller.ps1'; Copy-Item -LiteralPath $script:spikeSource -Destination $scriptPath
+    $containmentPath = Join-Path $root 't00-containment.ps1'; Copy-Item -LiteralPath $script:spikeContainmentSource -Destination $containmentPath
+    $prepPath = Join-Path $root 't00-full-suite-prep.ps1'; Copy-Item -LiteralPath $script:spikePrepSource -Destination $prepPath
     $probeSource = Join-Path $PSScriptRoot 'ci-network-probe.mjs'
     $probe = Join-Path $root 'probe.mjs'; Copy-Item -LiteralPath $probeSource -Destination $probe
     'immutable-t00' | Set-Content -LiteralPath "$root\canary"
     $manifest = @{ schema = 1; mainPid = $PID; controllerSid = (Get-SpikeSid); scenario = $Scenario; root = $root; childRoot = $childRoot; sid = $sid
-      script = $scriptPath; scriptHash = (Get-FileHash $scriptPath).Hash.ToLowerInvariant(); probe = $probe; probeHash = (Get-FileHash $probe).Hash.ToLowerInvariant()
-      pwsh = $tools.pwsh; node = $tools.node }
-    if (!$connectedPreparation) {
+      script = $scriptPath; scriptHash = (Get-FileHash $scriptPath).Hash.ToLowerInvariant()
+      containmentScript = $containmentPath; containmentHash = (Get-FileHash $containmentPath).Hash.ToLowerInvariant()
+      prepScript = $prepPath; prepHash = (Get-FileHash $prepPath).Hash.ToLowerInvariant()
+      probe = $probe; probeHash = (Get-FileHash $probe).Hash.ToLowerInvariant()
+      pwsh = $tools.pwsh; node = $tools.node
+      offlineVmFlag = $platform.offlineVmFlag; offlineVmReceipt = $platform.offlineVmReceipt }
+    if (!$isConnectedOnly) {
       $inventory = Get-SpikeInventory
       $proof.beforeInventory = $inventory
-      $manifest.seconds = 15
+      $manifest.seconds = if ($DisconnectSeconds -gt 0) { $DisconnectSeconds } elseif ($isDisconnectedFullSuite) { 240 } else { 15 }
       $manifest.adapters = $inventory.adapters
       Assert-SpikeManifest $manifest
     }
-    if ($connectedPreparation) {
-      $commit = (Invoke-SpikeWithoutGitSelectors { & git rev-parse HEAD } | Out-String).Trim()
-      if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$' -or $commit -cne $env:GITHUB_SHA) { throw 'Connected preparation checkout does not match the workflow commit' }
+    if ($isConnectedPreflight -or $usesFullSuite) {
       $sourceRoot = Split-Path -Parent $PSScriptRoot
+      $commit = (Invoke-SpikeWithoutGitSelectors { & git -C $sourceRoot rev-parse HEAD } | Out-String).Trim()
+      if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$' -or ($platform.actions -ceq 'true' -and $env:GITHUB_SHA -and $commit -cne $env:GITHUB_SHA)) {
+        throw 'Checkout does not match the expected 40-hex commit'
+      }
       $manifest.browser = Install-SpikeBrowser $root $manifest.node $sourceRoot
       $manifest.rust = Install-SpikeRust $manifest $sourceRoot $commit
+      if ($usesFullSuite) {
+        $manifest.fullSuiteStaging = New-T00FullSuiteStaging -Root $root -ChildRoot $childRoot -SourceRoot $sourceRoot -Commit $commit -Sid $sid -Tools $tools -Browser $manifest.browser -Rust $manifest.rust
+      }
     } else {
-      $commit = & git rev-parse HEAD
+      $sourceRoot = Split-Path -Parent $PSScriptRoot
+      $commit = & git -C $sourceRoot rev-parse HEAD
     }
     $manifest.address = (@(Resolve-DnsName github.com -Type A | Where-Object IPAddress | Select-Object -ExpandProperty IPAddress))[0]
     Save-SpikeJson $manifest "$root\manifest.json"
-    foreach ($path in @($root,$scriptPath,$probe,"$root\manifest.json",$manifest.pwsh,$manifest.node)) { Assert-SpikeSealed $path }
-    if ($connectedPreparation) {
+    foreach ($path in @($root,$scriptPath,$containmentPath,$prepPath,$probe,"$root\manifest.json",$manifest.pwsh,$manifest.node)) { Assert-SpikeSealed $path }
+    if ($isConnectedPreflight -or $usesFullSuite) {
       foreach ($rustPath in @($manifest.rust.source,$manifest.rust.toolchain,$manifest.rust.cargoHome,$manifest.rust.rustc,$manifest.rust.cargo,$manifest.rust.linker)) {
         if ($rustPath) { Assert-SpikeSealed $rustPath }
       }
     }
-    $proof.sources = @{ controller = $manifest.scriptHash; probe = $manifest.probeHash; commit = $commit }
+    $proof.sources = @{ controller = $manifest.scriptHash; containment = $manifest.containmentHash; prep = $manifest.prepHash; probe = $manifest.probeHash; commit = $commit }
     $proof.tools = @{ pwshPath = $manifest.pwsh; nodePath = $manifest.node; pwsh = (Get-FileHash $manifest.pwsh).Hash; node = (Get-FileHash $manifest.node).Hash; powershellVersion = $PSVersionTable.PSVersion.ToString(); nodeVersion = (& $manifest.node --version); image = $env:ImageVersion; frequency = [Diagnostics.Stopwatch]::Frequency }
     $credential = [pscredential]::new("$env:COMPUTERNAME\$account", $secure)
-    if ($connectedPreparation) { $baselineStarted = Get-SpikeTick }
+    if ($isConnectedOnly) { $baselineStarted = Get-SpikeTick }
     $baseline = Start-SpikeMode $manifest 'Child' $credential 'before'
     $owned.Add($baseline)
-    $baselineTimeout = if ($connectedPreparation) { 45000 } else { 20000 }
+    $baselineTimeout = if ($isConnectedFullSuite) { 720000 } elseif ($isConnectedPreflight) { 90000 } else { 20000 }
     if (!$baseline.WaitForExit($baselineTimeout) -or $baseline.ExitCode -ne 0) { throw 'Standard credential/profile/desktop baseline failed' }
-    if ($connectedPreparation) {
+    if ($isConnectedPreflight) {
       try { $result = Read-SpikeJson "$childRoot\before.json" -NoEnumerate } catch { throw 'Connected preparation receipt could not be read' }
       if ($result -isnot [Collections.IDictionary] -or $result.sid -isnot [string] -or $result.sid -cne $sid -or
           ($result.pid -isnot [int] -and $result.pid -isnot [long]) -or $result.pid -ne $baseline.Id -or
@@ -1211,6 +1400,31 @@ function Invoke-SpikeRun {
       if ($rust.msvcVersion) {
         $proof.tools += @{ rustVersion = $rustProof.rustVersion; cargoVersion = $rustProof.cargoVersion; msvcVersion = $rust.msvcVersion; sdkVersion = $rust.sdkVersion; linkerSha256 = $rust.linkerSha256; sourceSha256 = $rust.sourceSha256; cargoHomeSha256 = $rust.cargoHomeSha256; toolchainSha256 = $rust.toolchainSha256 }
       }
+    } elseif ($isConnectedFullSuite) {
+      try { $result = Read-SpikeJson "$childRoot\before.json" -NoEnumerate } catch { throw 'Connected full-suite receipt could not be read' }
+      if ($result -isnot [Collections.IDictionary] -or $result.sid -cne $sid -or $result.pid -ne $baseline.Id -or
+          $result.start -lt $baselineStarted -or $result.end -lt $result.start -or $result.end -gt (Get-SpikeTick)) { throw 'Connected full-suite standard-token receipt is invalid' }
+      foreach ($flag in @('canaryDenied','outputWritable','profileWritable')) {
+        if ($result[$flag] -isnot [bool] -or !$result[$flag]) { throw 'Connected full-suite standard-token receipt is invalid' }
+      }
+      Assert-SpikeProbe $result.probe $true
+      $childPrefix = (Assert-SpikeRegularPath $childRoot 'Directory' 'Child root').TrimEnd('\') + '\'
+      if (!$result.checkout -or $result.checkout.verified -ne $true -or ![string]$result.checkout.checkout.StartsWith($childPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Connected full-suite checkout was not verified inside childRoot'
+      }
+      if ([string]::IsNullOrWhiteSpace([string]$result.cargoTargetDir) -or ![string]$result.cargoTargetDir.StartsWith($childPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Connected full-suite CARGO_TARGET_DIR escaped childRoot'
+      }
+      $proof.coldFullSuite = Read-SpikeFullSuiteResult $result.coldFullSuite $childRoot 'Cold'
+      $proof.warmFullSuite = Read-SpikeFullSuiteResult $result.warmFullSuite $childRoot 'Warm'
+      Export-SpikeFullSuiteLogs $proof.coldFullSuite (Join-Path $Output 'full-suite-logs\cold') $manifest $root
+      Export-SpikeFullSuiteLogs $proof.warmFullSuite (Join-Path $Output 'full-suite-logs\warm') $manifest $root
+      $proof.checkout = [string]$result.checkout.checkout
+      $proof.cargoTargetDir = [string]$result.cargoTargetDir
+      $proof.before = @{ sid = $sid; pid = $baseline.Id; start = $result.start; end = $result.end; canaryDenied = $true; outputWritable = $true; profileWritable = $true
+        probe = @{ connected = $true; loopback = $true }; versions = $result.versions }
+      $proof.staging = @{ sourceFiles = $manifest.fullSuiteStaging.sourceFiles; sourceSha256 = $manifest.fullSuiteStaging.sourceSha256; bundleSha256 = $manifest.fullSuiteStaging.bundleSha256
+        packageLockSha256 = $manifest.fullSuiteStaging.packageLockSha256; rustComponents = $manifest.fullSuiteStaging.rust.componentHashes }
     } else {
       $proof.before = Read-SpikeJson "$childRoot\before.json"
       $child = Start-SpikeMode $manifest 'Child' $credential 'during'
@@ -1224,48 +1438,62 @@ function Invoke-SpikeRun {
       $owned.Add($supervisor)
       Save-SpikeJson @{ id = $supervisor.Id; start = $supervisor.StartTime.ToUniversalTime().Ticks } "$root\supervisor.json"
       $action = New-ScheduledTaskAction -Execute $manifest.pwsh -Argument "-NoProfile -File `"$scriptPath`" -Mode Watchdog -State `"$root\manifest.json`"" -WorkingDirectory $root
-      $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 3) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+      $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
       if ($settings.RunOnlyIfNetworkAvailable -or $settings.RunOnlyIfIdle) { throw 'Watchdog has a network/idle scheduling condition' }
       Register-ScheduledTask -TaskName $task -Action $action -Settings $settings -User 'SYSTEM' -RunLevel Highest | Out-Null; $registered = $true
       Start-ScheduledTask -TaskName $task
-      $recovery = Wait-SpikeFile "$root\recovery.json" 90
+      $recovery = Wait-SpikeFile "$root\recovery.json" ($manifest.seconds + 90)
       if (!$supervisor.WaitForExit(5000)) { throw 'Supervisor did not exit' }
-      if ($Scenario -eq 'normal' -and $supervisor.ExitCode -ne 0) { throw 'Normal supervisor failed' }
+      if ($Scenario -in @('normal','disconnected-full-suite') -and $supervisor.ExitCode -ne 0) { throw 'Normal supervisor failed' }
       if ($Scenario -eq 'supervisor-death') {
         $proof.death = Read-SpikeJson "$root\death.json"
         if ($supervisor.ExitCode -eq 0 -or $proof.death.pid -ne $supervisor.Id -or $proof.death.reason -cne 'deliberate-supervisor-death') { throw 'Supervisor death injection was not established' }
       }
-      $proof.recovery = $recovery; $proof.watchdog = Read-SpikeJson "$root\ack.json"; $proof.arm = Read-SpikeJson "$root\arm.json"
+      $proof.recovery = $recovery; $proof.jobContainment = $recovery.jobContainment; $proof.watchdog = Read-SpikeJson "$root\ack.json"; $proof.arm = Read-SpikeJson "$root\arm.json"
       if (!$monitor.WaitForExit(5000) -or $monitor.ExitCode -ne 0) { throw 'Independent inventory monitor failed or blocked' }
       $proof.timeline = Read-SpikeJson "$root\timeline.json"; $proof.disabled = Read-SpikeJson "$root\release.json"
       $endSamples = @($proof.timeline.samples | Where-Object { $_.isolated -and $_.tick -le $proof.arm.deadline } | Sort-Object tick)
-      if (!$proof.timeline.complete -or !$endSamples.Count -or $endSamples[-1].tick -lt ($proof.arm.deadline - [Diagnostics.Stopwatch]::Frequency)) { throw 'Missing timely final disabled inventory sample' }
+      if (!$proof.timeline.complete -or !$endSamples.Count -or (!$isDisconnectedFullSuite -and $endSamples[-1].tick -lt ($proof.arm.deadline - [Diagnostics.Stopwatch]::Frequency))) { throw 'Missing timely final disabled inventory sample' }
       $proof.endInventory = $endSamples[-1]
       if (!$child.WaitForExit(1000) -or $child.ExitCode -ne 0) { throw 'Disconnected child failed or was killed at deadline' }
       $proof.during = Read-SpikeJson "$childRoot\during.json"
       if ($proof.during.start -lt $proof.disabled.tick -or $proof.during.end -ge $recovery.restoreStart -or $proof.during.end -gt $proof.arm.deadline) { throw 'Probe fell outside the disconnected interval' }
       Assert-SpikeProbe $proof.before.probe $true; Assert-SpikeProbe $proof.during.probe $false
       if (!$recovery.pass -or !$recovery.childStopped -or $proof.timeline.error) { throw 'Watchdog recovery proof failed' }
+      if ($isDisconnectedFullSuite) {
+        $childPrefix = (Assert-SpikeRegularPath $childRoot 'Directory' 'Child root').TrimEnd('\') + '\'
+        if (!$proof.during.checkout -or $proof.during.checkout.verified -ne $true -or ![string]$proof.during.checkout.checkout.StartsWith($childPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+          throw 'Disconnected full-suite checkout was not verified inside childRoot'
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$proof.during.cargoTargetDir) -or ![string]$proof.during.cargoTargetDir.StartsWith($childPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+          throw 'Disconnected full-suite CARGO_TARGET_DIR escaped childRoot'
+        }
+        $proof.fullSuite = Read-SpikeFullSuiteResult $proof.during.fullSuite $childRoot 'Cold'
+        Export-SpikeFullSuiteLogs $proof.fullSuite (Join-Path $Output 'full-suite-logs') $manifest $root
+        $proof.checkout = [string]$proof.during.checkout.checkout
+        $proof.cargoTargetDir = [string]$proof.during.cargoTargetDir
+        $proof.isolationDurationSeconds = [math]::Round(($recovery.restoreStart - $proof.disabled.tick) / [double][Diagnostics.Stopwatch]::Frequency, 3)
+      }
       $after = Start-SpikeMode $manifest 'Child' $credential 'after'
       $owned.Add($after)
       if (!$after.WaitForExit(20000) -or $after.ExitCode -ne 0) { throw 'Same-account post-restoration probe failed' }
       $proof.after = Read-SpikeJson "$childRoot\after.json"; Assert-SpikeProbe $proof.after.probe $true
     }
-    $proof.sourceStable = ((Get-FileHash $scriptPath).Hash.ToLowerInvariant() -ceq $manifest.scriptHash -and (Get-FileHash $probe).Hash.ToLowerInvariant() -ceq $manifest.probeHash -and (Get-FileHash $script:spikeSource).Hash.ToLowerInvariant() -ceq $manifest.scriptHash)
-    if ($connectedPreparation) { $proof.sourceStable = $proof.sourceStable -and (Get-FileHash $probeSource).Hash.ToLowerInvariant() -ceq $manifest.probeHash }
+    $proof.sourceStable = ((Get-FileHash $scriptPath).Hash.ToLowerInvariant() -ceq $manifest.scriptHash -and (Get-FileHash $containmentPath).Hash.ToLowerInvariant() -ceq $manifest.containmentHash -and (Get-FileHash $prepPath).Hash.ToLowerInvariant() -ceq $manifest.prepHash -and (Get-FileHash $probe).Hash.ToLowerInvariant() -ceq $manifest.probeHash -and (Get-FileHash $script:spikeSource).Hash.ToLowerInvariant() -ceq $manifest.scriptHash -and (Get-FileHash $script:spikeContainmentSource).Hash.ToLowerInvariant() -ceq $manifest.containmentHash -and (Get-FileHash $script:spikePrepSource).Hash.ToLowerInvariant() -ceq $manifest.prepHash)
+    if ($isConnectedPreflight -or $usesFullSuite) { $proof.sourceStable = $proof.sourceStable -and (Get-FileHash $probeSource).Hash.ToLowerInvariant() -ceq $manifest.probeHash }
     if (!$proof.sourceStable -or (Get-FileHash $manifest.node).Hash -cne $proof.tools.node -or (Get-FileHash $manifest.pwsh).Hash -cne $proof.tools.pwsh) { throw 'Controller, probe or tool bytes drifted' }
     $proof.pass = $true
   } catch { $proof.error = $_.Exception.Message; throw }
   finally {
-    if (!$connectedPreparation -and $manifest -and (Test-Path "$root\arm.json") -and !(Test-Path "$root\recovery.json")) {
+    if (!$isConnectedOnly -and $manifest -and (Test-Path "$root\arm.json") -and !(Test-Path "$root\recovery.json")) {
       try { $null = Wait-SpikeFile "$root\recovery.json" 45 } catch { $proof.recoveryMissing = $true }
     }
     foreach ($process in $owned) {
       try {
         if ($process.HasExited) { continue }
-        if ($connectedPreparation) {
+        if ($isConnectedOnly) {
           $process.Kill($true)
-          if (!$process.WaitForExit(5000)) { throw 'Connected preparation parent did not exit after process-tree termination' }
+          if (!$process.WaitForExit(5000)) { throw 'Connected parent did not exit after process-tree termination' }
         } else { $null = Stop-SpikeChild @{ id = $process.Id; start = $process.StartTime.ToUniversalTime().Ticks } }
       } catch { $proof.cleanupError = $_.Exception.Message; $proof.pass = $false }
     }
@@ -1277,7 +1505,7 @@ function Invoke-SpikeRun {
       $publicProof = Protect-SpikeEvidence ($proof | ConvertTo-Json -Depth 16) $manifest $root | ConvertFrom-Json -AsHashtable
       if ($tools) { $publicProof.tools += @{ runtimeFiles = $tools.runtimeFiles; runtimeManifest = $tools.runtimeManifest; runtimeHash = $tools.runtimeHash } } # Keep the relative-path manifest bytes intact after redaction.
       Save-SpikeJson $publicProof (Join-Path $Output $receiptName)
-      if (!$connectedPreparation) {
+      if (!$isConnectedOnly) {
         foreach ($name in @('ack.json','arm.json','release.json','disabler-complete.json','recovery-fence.json','recovery.json','timeline.json','death.json','watchdog-error.json')) {
           if (Test-Path "$root\$name") {
             $publicReceipt = Protect-SpikeEvidence (Get-Content -LiteralPath "$root\$name" -Raw) $manifest $root

@@ -1,5 +1,5 @@
 #requires -Version 7.5
-param([ValidateSet('all','RustProof','RustNativeSmoke','RustLifetime')][string]$Focus = 'all')
+param([ValidateSet('all','RustProof','RustNativeSmoke','RustLifetime','ContainmentFence','FullSuite')][string]$Focus = 'all')
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot '../scripts/ci-disconnect-spike.ps1'
 if (!(Test-Path -LiteralPath $source)) { throw 'Missing hosted spike controller' }
@@ -13,6 +13,534 @@ function Assert-Throws([scriptblock]$Action, [string]$Name) {
   $failed = $false
   try { & $Action } catch { $failed = $true }
   if (!$failed) { throw "Accepted unsafe scenario: $Name" }
+}
+if ($Focus -in @('all','ContainmentFence')) {
+  & {
+    $containmentModule = Join-Path $PSScriptRoot '../scripts/t00-containment.ps1'
+    if (!(Test-Path -LiteralPath $containmentModule)) { throw 'Missing scripts/t00-containment.ps1' }
+    . $containmentModule
+    $scratch = [IO.Directory]::CreateTempSubdirectory('t00-round2-containment-')
+    try {
+      $root = Join-Path $scratch.FullName 'sealed'
+      $null = New-Item -ItemType Directory -Path $root
+      $manifest = @{
+        schema = 1; seconds = 15; mainPid = ($PID + 100000); controllerSid = 'S-1-5-21-500'
+        root = $root; childRoot = (Join-Path $root 'child'); sid = 'S-1-5-21-1001'
+        script = $script:spikeSource; scriptHash = ('a' * 64); pwsh = 'C:\sealed\pwsh.exe'; node = 'C:\sealed\node.exe'
+        adapters = @(
+          @{ guid = '00000000-0000-0000-0000-000000000001'; device = 'pci1'; index = 4; admin = 'Up'; status = 'Up'
+             identityProperties = @{ deviceId = 'dev-0'; interfaceName = 'if-0'; netLuid = '1000'; interfaceIndex = 4; interfaceAdminStatus = 1; hidden = $false; virtual = $false; hardware = $true }
+             bindings = @() }
+        )
+      }
+      # 2.1 Watchdog refuses armed.json if Job attach fails -> Supervisor cannot disable NIC
+      & {
+        $State = "$root\manifest.json"; $Mode = 'Watchdog'
+        $script:savedMock = @{}; $script:adapterMutations = 0
+        function Get-SpikeSid { 'S-1-5-18' }
+        function Assert-SpikeSealed($Path, $ControllerSid) {}
+        function Get-ChildItem { param($Path) @() }
+        function Get-CimInstance { param($ClassName,$Filter) [pscustomobject]@{ ParentProcessId = 0 } }
+        function Get-FileHash { param($Path) @{ Hash = ('a' * 64) } }
+        function Read-SpikeJson([string]$Path) {
+          if ($Path -like '*supervisor.json') { @{ id = ($PID + 200000); start = 123 } }
+          else { @{ id = ($PID + 300000); start = 123 } }
+        }
+        function Get-Process { param($Id,$ErrorAction) [pscustomobject]@{ StartTime = [DateTime]::new(123, [DateTimeKind]::Utc); Handle = 42 } }
+        function Get-NetAdapter { param([switch]$IncludeHidden) [pscustomobject]@{ mock = $true } }
+        function Get-SpikeAdapterMatches($Adapter,$Objects) { [pscustomobject]@{ mock = $true } }
+        function Get-SpikeInventory { @{ adapters = @($manifest.adapters) } }
+        function Wait-SpikeFile { param($Path,$Seconds)
+          if ($Path -like '*armed.json') { throw 'Timed out waiting for armed.json' }
+          if ($Path -like '*ack.json') { return @{ pid = $PID; sid = 'S-1-5-18'; trackingAbsent = $true; independent = $true; snapshot = (Get-SpikeAdapterKey $manifest.adapters) } }
+          @{ tick = 100; deadline = 100 + 15 * [Diagnostics.Stopwatch]::Frequency; child = @{ id = ($PID + 300000); start = 123 }; supervisor = @{ id = ($PID + 200000); start = 123 } }
+        }
+        function Save-SpikeJson($Value, [string]$Path) { $script:savedMock[$Path] = $Value }
+        function New-T00ContainmentJob { param($Identity,$ActiveProcessLimit,$JobMemoryLimitBytes) throw 'Simulated AssignProcessToJobObject failure' }
+        function Close-T00ContainmentJob { param($Job) }
+        function Set-SpikeAdapter($Adapter, [bool]$Enable) { $script:adapterMutations++ }
+        $parseTokens = $null; $parseErrors = $null
+        $sourceAst = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$parseTokens, [ref]$parseErrors)
+        $dispatch = $sourceAst.EndBlock.Statements[-1].Extent.Text
+        Assert-Throws { Invoke-Expression $dispatch } 'Watchdog job attach failure'
+        if ($script:savedMock.ContainsKey("$root\armed.json")) { throw 'Watchdog wrote armed.json despite Job attach failure' }
+        if (!$script:savedMock.ContainsKey("$root\watchdog-error.json")) { throw 'Watchdog failed to write watchdog-error.json on Job attach failure' }
+        function Assert-SpikeHost { param($Context,$ConnectedPreparation,$ScenarioName) }
+        Assert-Throws { Invoke-SpikeSupervisor $manifest } 'Supervisor proceeded without armed.json'
+        if ($script:adapterMutations -ne 0) { throw 'Supervisor mutated NIC without armed.json' }
+      }
+
+      # Helper to spawn a real Child + detached Grandchild for live Win32 Job containment recovery tests
+      $pwshExe = (Get-Command pwsh.exe -ErrorAction SilentlyContinue)?.Source
+      if (!$pwshExe) { $pwshExe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName }
+      function Start-LiveChildWithGrandchild([string]$MarkerDir) {
+        $uid = [guid]::NewGuid().ToString('N')
+        $goGate = Join-Path $MarkerDir "go-$uid.txt"
+        $gcMarker = Join-Path $MarkerDir "gc-$uid.txt"
+        $childScript = @"
+while (!(Test-Path -LiteralPath '$($goGate.Replace("'","''"))')) { Start-Sleep -Milliseconds 20 }
+`$p = Start-Process -FilePath '$($pwshExe.Replace("'","''"))' -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 60') -PassThru -WindowStyle Hidden
+Set-Content -LiteralPath '$($gcMarker.Replace("'","''"))' -Value ([string]`$p.Id)
+Start-Sleep -Seconds 60
+"@
+        $childProc = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile','-Command',$childScript) -PassThru -WindowStyle Hidden
+        $childId = @{ id = $childProc.Id; start = $childProc.StartTime.ToUniversalTime().Ticks }
+        $job = New-T00ContainmentJob -Identity $childId
+        'go' | Set-Content -LiteralPath $goGate
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Path -LiteralPath $gcMarker) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 50 }
+        if (!(Test-Path -LiteralPath $gcMarker)) {
+          Close-T00ContainmentJob -Job $job
+          if (!$childProc.HasExited) { $childProc.Kill($true) }
+          throw 'Child did not spawn grandchild in time'
+        }
+        $gcPid = [int](Get-Content -LiteralPath $gcMarker -Raw).Trim()
+        @{
+          childProc = $childProc
+          childIdentity = $childId
+          grandchildPid = $gcPid
+          job = $job
+        }
+      }
+
+      # 2.2 Supervisor dies BEFORE disabler-complete.json -> Watchdog terminates Child Job immediately, networkHeld = $true
+      & {
+        $caseRoot = Join-Path $scratch.FullName 'case-sup-die-before'
+        $null = New-Item -ItemType Directory -Path $caseRoot
+        $caseManifest = $manifest.Clone(); $caseManifest.root = $caseRoot
+        $spawn = Start-LiveChildWithGrandchild $caseRoot
+        $job = $spawn.job
+        $script:enableCalls = 0
+        try {
+          function Test-SpikeProcess($Identity) { $false }
+          function Stop-SpikeChild($Child, [bool]$RequireCleanExit = $false) {
+            if ($Child.id -eq $spawn.childIdentity.id) { return $false }
+            $true
+          }
+          function Set-SpikeAdapter($Adapter, [bool]$Enable) { if ($Enable) { $script:enableCalls++ } }
+          function Get-SpikeInventory { @{ adapters = @($caseManifest.adapters) } }
+          $tickNow = Get-SpikeTick
+          $arm = @{ tick = $tickNow; deadline = $tickNow + 15 * [Diagnostics.Stopwatch]::Frequency; child = $spawn.childIdentity; supervisor = @{ id = ($PID + 200000); start = 123 } }
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $rec = Invoke-SpikeRecovery $caseManifest $arm (Join-Path $caseRoot 'recovery.json') $job
+          $sw.Stop()
+          if ($rec.pass -or !$rec.networkHeld -or $script:enableCalls -ne 0) { throw 'Supervisor death before disabler-complete enabled NIC or passed' }
+          if ($rec.trigger -cne 'supervisor-died-before-complete') { throw "Expected early trigger supervisor-died-before-complete, got $($rec.trigger)" }
+          if ($sw.ElapsedMilliseconds -ge 8000) { throw "Watchdog waited too long instead of early-waking on supervisor death ($($sw.ElapsedMilliseconds)ms)" }
+          if (!(Test-Path -LiteralPath (Join-Path $caseRoot 'recovery-fence.json'))) { throw 'recovery-fence.json missing' }
+          if (!$rec.jobContainment -or $rec.jobContainment.activeProcessesAfter -ne 0 -or !$rec.jobContainment.terminatedByJob -or !$rec.jobContainment.limits) { throw 'Job containment receipt missing or incomplete' }
+          if (Get-Process -Id $spawn.grandchildPid -ErrorAction SilentlyContinue) { throw 'Detached grandchild survived Invoke-SpikeRecovery' }
+        } finally {
+          Close-T00ContainmentJob -Job $job
+          if (!$spawn.childProc.HasExited) { $spawn.childProc.Kill($true) }
+          $gc = Get-Process -Id $spawn.grandchildPid -ErrorAction SilentlyContinue; if ($gc) { $gc.Kill() }
+        }
+      }
+
+      # 2.3 Supervisor dies AFTER release.json -> Watchdog terminates Child Job (activeProcessesAfter = 0) before re-enabling NIC
+      & {
+        $caseRoot = Join-Path $scratch.FullName 'case-sup-die-after'
+        $null = New-Item -ItemType Directory -Path $caseRoot
+        $caseManifest = $manifest.Clone(); $caseManifest.root = $caseRoot
+        $spawn = Start-LiveChildWithGrandchild $caseRoot
+        $job = $spawn.job
+        $script:order = [Collections.Generic.List[string]]::new()
+        try {
+          # Child exits cleanly after leaving detached grandchild alive!
+          $spawn.childProc.Kill()
+          $null = $spawn.childProc.WaitForExit(2000)
+          $script:snapAfterStop = $null
+          function Test-SpikeProcess($Identity) { $false }
+          function Stop-SpikeChild($Child, [bool]$RequireCleanExit = $false) { $script:order.Add('stop-child'); $true }
+          function Test-SpikeRelease($M, $A) { $script:order.Add('test-release'); $true }
+          function Set-SpikeAdapter($Adapter, [bool]$Enable) {
+            if ($Enable) {
+              $script:snapAfterStop = Get-T00ContainmentSnapshot -Job $job
+              $script:order.Add('enable-nic')
+            }
+          }
+          function Get-SpikeInventory { @{ adapters = @($caseManifest.adapters) } }
+          $tickNow = 1000L
+          $arm = @{ tick = $tickNow; deadline = $tickNow + 15 * [Diagnostics.Stopwatch]::Frequency; child = $spawn.childIdentity; supervisor = @{ id = ($PID + 200000); start = 123 } }
+          $script:fakeTick = $tickNow
+          function Get-SpikeTick { if ($script:fakeTick -lt $arm.deadline) { $script:fakeTick = $arm.deadline }; $script:fakeTick }
+          '{}' | Set-Content -LiteralPath (Join-Path $caseRoot 'disabler-complete.json')
+          '{}' | Set-Content -LiteralPath (Join-Path $caseRoot 'release.json')
+          $rec = Invoke-SpikeRecovery $caseManifest $arm (Join-Path $caseRoot 'recovery.json') $job
+          if (!$rec.pass -or $rec.networkHeld) { throw "Expected recovery pass after release.json, got errors: $($rec.errors -join '; ')" }
+          if (!$rec.jobContainment -or $rec.jobContainment.activeProcessesAfter -ne 0 -or !$rec.jobContainment.terminatedByJob -or $rec.jobContainment.totalProcesses -lt 2) { throw 'Job containment did not terminate detached grandchild or record accounting' }
+          if ($null -eq $script:snapAfterStop -or $script:snapAfterStop.activeProcesses -ne 0) { throw 'NIC was re-enabled while Job still had active processes' }
+          if ($script:order[-1] -cne 'enable-nic') { throw 'NIC enable was not last step after containment stop' }
+          if (Get-Process -Id $spawn.grandchildPid -ErrorAction SilentlyContinue) { throw 'Detached grandchild survived post-release Job termination' }
+        } finally {
+          Close-T00ContainmentJob -Job $job
+          if (!$spawn.childProc.HasExited) { $spawn.childProc.Kill($true) }
+          $gc = Get-Process -Id $spawn.grandchildPid -ErrorAction SilentlyContinue; if ($gc) { $gc.Kill() }
+        }
+      }
+
+      # 2.4 Stop-T00ContainmentJob reports live processes -> Invoke-SpikeRecovery keeps networkHeld = $true and returns FAIL
+      & {
+        $caseRoot = Join-Path $scratch.FullName 'case-live-processes'
+        $null = New-Item -ItemType Directory -Path $caseRoot
+        $caseManifest = $manifest.Clone(); $caseManifest.root = $caseRoot
+        $script:enableCount = 0
+        function Test-SpikeProcess($Identity) { $false }
+        function Stop-SpikeChild($Child, [bool]$RequireCleanExit = $false) { $true }
+        function Test-SpikeRelease($M, $A) { $true }
+        function Stop-T00ContainmentJob { param($Job,[switch]$RequireForce)
+          @{ terminated = $true; activeProcessesAfter = 1; totalProcesses = 2; totalTerminatedProcesses = 1; peakJobMemoryBytes = 2048; observedChildPids = @(42,99); remainingPids = @(99); allExited = $false; limits = @{ limitFlags = '0x2208' } }
+        }
+        function Set-SpikeAdapter($Adapter, [bool]$Enable) { if ($Enable) { $script:enableCount++ } }
+        function Get-SpikeInventory { @{ adapters = @($caseManifest.adapters) } }
+        $tickNow = 1000L
+        $arm = @{ tick = $tickNow; deadline = $tickNow + 15 * [Diagnostics.Stopwatch]::Frequency; child = @{ id = 42; start = 123 }; supervisor = @{ id = 41; start = 122 } }
+        $script:fakeTick = $tickNow
+        function Get-SpikeTick { if ($script:fakeTick -lt $arm.deadline) { $script:fakeTick = $arm.deadline }; $script:fakeTick }
+        '{}' | Set-Content -LiteralPath (Join-Path $caseRoot 'disabler-complete.json')
+        $rec = Invoke-SpikeRecovery $caseManifest $arm (Join-Path $caseRoot 'recovery.json') @{ mockJob = $true }
+        if ($rec.pass -or !$rec.networkHeld -or $script:enableCount -ne 0 -or $rec.jobContainment.activeProcessesAfter -ne 1) {
+          throw 'Recovery re-enabled NIC or passed when Stop-T00ContainmentJob reported live processes'
+        }
+      }
+
+      $spikeAst = Get-Content -LiteralPath $source -Raw
+      if ($spikeAst -match '# shortcut: forced probe exit cannot prove descendant cleanup') {
+        throw 'Removed shortcut comment still present in Stop-SpikeChild'
+      }
+      Write-Output 'PASS Round 2 ContainmentFence checks (Watchdog Job attach, supervisor-death before/after release, live-process hold)'
+    } finally {
+      $scratch.Delete($true)
+    }
+  }
+  if ($Focus -ceq 'ContainmentFence') { return }
+}
+if ($Focus -in @('all','FullSuite')) {
+  & {
+    $prepModule = Join-Path $PSScriptRoot '../scripts/t00-full-suite-prep.ps1'
+    if (!(Test-Path -LiteralPath $prepModule)) { throw 'Missing scripts/t00-full-suite-prep.ps1' }
+    . $prepModule
+    $scratch = [IO.Directory]::CreateTempSubdirectory('t00-round3-fullsuite-')
+    try {
+      # 3.1 Assert-SpikeHost offline VM & branch checks
+      $vmReceiptPath = Join-Path $scratch.FullName 'offline-vm-receipt.json'
+      @{ schema = 1; disposableVm = $true; vmId = 't00-vm-01'; purpose = 't00-gate-c-offline-vm' } | ConvertTo-Json | Set-Content -LiteralPath $vmReceiptPath
+      $badVmReceiptPath = Join-Path $scratch.FullName 'bad-vm-receipt.json'
+      @{ schema = 1; disposableVm = $false; vmId = 'dev-pc'; purpose = 'wrong' } | ConvertTo-Json | Set-Content -LiteralPath $badVmReceiptPath
+
+      Assert-Throws { Assert-SpikeHost @{ windows = $true; admin = $true; actions = ''; runner = ''; workflow = ''; job = ''; temp = ''; branch = ''; offlineVm = $false; offlineVmFlag = $false; offlineVmReceipt = '' } $false 'disconnected-full-suite' } 'accidental dev-PC without offline VM flag'
+      Assert-Throws { Assert-SpikeHost @{ windows = $true; admin = $true; actions = ''; runner = ''; workflow = ''; job = ''; temp = ''; branch = ''; offlineVm = $true; offlineVmFlag = $true; offlineVmReceipt = '' } $false 'disconnected-full-suite' } 'offline VM without receipt'
+      Assert-Throws { Assert-SpikeHost @{ windows = $true; admin = $true; actions = ''; runner = ''; workflow = ''; job = ''; temp = ''; branch = ''; offlineVm = $true; offlineVmFlag = $true; offlineVmReceipt = $badVmReceiptPath } $false 'disconnected-full-suite' } 'non-disposable VM receipt'
+      Assert-Throws { Assert-SpikeHost @{ windows = $true; admin = $true; actions = 'true'; runner = 'github-hosted'; workflow = 'T00 disconnect feasibility'; job = 'spike'; temp = 'C:\runner\temp'; branch = 'refs/heads/codex/t00-offline-spike'; offlineVm = $true; offlineVmFlag = $true; offlineVmReceipt = $vmReceiptPath } $false 'disconnected-full-suite' } 'offline VM spoofed inside GitHub Actions'
+      Assert-SpikeHost @{ windows = $true; admin = $true; actions = ''; runner = ''; workflow = ''; job = ''; temp = ''; branch = ''; offlineVm = $true; offlineVmFlag = $true; offlineVmReceipt = $vmReceiptPath } $false 'disconnected-full-suite'
+      Assert-SpikeHost @{ windows = $true; admin = $true; actions = 'true'; runner = 'github-hosted'; workflow = 'T00 disconnect feasibility'; job = 'spike'; temp = 'C:\runner\temp'; branch = 'refs/heads/codex/t00-gate-c' } $true 'connected-full-suite'
+      Assert-Throws { Assert-SpikeHost @{ windows = $true; admin = $true; actions = 'true'; runner = 'github-hosted'; workflow = 'T00 disconnect feasibility'; job = 'spike'; temp = 'C:\runner\temp'; branch = 'refs/heads/codex/t00-offline-spike' } $true 'connected-full-suite' } 'connected-full-suite on offline spike branch'
+
+      function New-Mock14Phases([string]$OutRoot, [bool]$SourceStable = $true) {
+        $phases = [Collections.Generic.List[object]]::new()
+        $idx = 0
+        foreach ($pair in @(@('core',10),@('browser',3),@('hardware',1))) {
+          $s = $pair[0]; $count = $pair[1]
+          $sDir = Join-Path $OutRoot "ci-$s"
+          $null = New-Item -ItemType Directory -Path $sDir -Force
+          $sPhases = @()
+          for ($i = 1; $i -le $count; $i++) {
+            $idx++
+            $logName = "$s-$i.log"
+            "phase=$s-$i root_marker=secret-adapter-guid-0001" | Set-Content -LiteralPath (Join-Path $sDir $logName)
+            $pObj = [ordered]@{ index = $idx; suite = $s; phase = "$s-$i"; seconds = 2.0; exitCode = 0; log = $logName; sha256 = ('a' * 64) }
+            $sPhases += @{ phase = "$s-$i"; seconds = 2.0; exitCode = 0; log = $logName; sha256 = ('a' * 64) }
+            $phases.Add($pObj)
+          }
+          @{ suite = $s; sourceStable = $SourceStable; phases = $sPhases } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $sDir 'receipt.json')
+        }
+        @{
+          schema = 1; targetMode = 'Cold'; outputRoot = $OutRoot; budgetSeconds = 70.0
+          grandTotalSeconds = 28.0; phaseSumSeconds = 28.0; deltaVsBudgetSeconds = -42.0
+          withinBudget = $true; allSourceStable = $SourceStable; phaseCount = 14
+          suiteTotals = @{ core = 20.0; browser = 6.0; hardware = 2.0 }
+          phases = $phases.ToArray()
+          receipts = @{
+            core = (Join-Path $OutRoot 'ci-core\receipt.json')
+            browser = (Join-Path $OutRoot 'ci-browser\receipt.json')
+            hardware = (Join-Path $OutRoot 'ci-hardware\receipt.json')
+          }
+        }
+      }
+
+      # 3.2 connected-full-suite mock e2e
+      & {
+        $Scenario = 'connected-full-suite'
+        $outDir = Join-Path $scratch.FullName 'out-connected-full'
+        $Output = $outDir
+        $expectedSid = 'S-1-5-21-123-456-789-1002'; $expectedCommit = 'c' * 40
+        $pfRoot = Join-Path $scratch.FullName 'ProgramFiles'
+        $null = New-Item -ItemType Directory -Path $pfRoot
+        $fixture = @{ receipt = @{}; launched = @(); forbidden = @(); removed = @(); sourceStable = $true }
+        function Get-SpikePlatform { @{ windows = $true; admin = $true; actions = 'true'; runner = 'github-hosted'; workflow = 'T00 disconnect feasibility'; job = 'spike'; temp = 'C:\runner\temp'; branch = 'refs/heads/codex/t00-gate-c' } }
+        function Get-SpikeSid { 'S-1-5-21-123-456-789-500' }
+        function New-LocalUser { param($Name,$Password,[switch]$AccountNeverExpires,[switch]$PasswordNeverExpires) @{ SID = @{ Value = $expectedSid } } }
+        function Add-LocalGroupMember { param($SID,$Member) }
+        function Get-LocalGroup { @{ SID = @{ Value = 'S-1-5-32-545' } } }
+        function Get-LocalGroupMember { param($SID) @{ SID = @{ Value = $expectedSid } } }
+        function Remove-LocalUser { param($Name) $fixture.removed += $Name }
+        function Set-SpikeAcl { param($Path,$Sid,$Rights) }
+        function Assert-SpikeSealed { param($Path,$ControllerSid) }
+        function Install-SpikeTools { param($Root,$Pwsh,$Node)
+          $null = New-Item -ItemType Directory -Path "$Root\powershell" -Force
+          'pwsh' | Set-Content "$Root\powershell\pwsh.exe"
+          @{ pwsh = "$Root\powershell\pwsh.exe"; node = 'mockNode'; runtimeFiles = 1; runtimeManifest = '{"schema":1,"files":{"pwsh.exe":"' + ('a'*64) + '"}}'; runtimeHash = ('b' * 64) }
+        }
+        function mockNode { $global:LASTEXITCODE = 0; 'v24.19.0' }
+        function Get-FileHash { param($Path,$LiteralPath) @{ Hash = ('a' * 64) } }
+        function Install-SpikeBrowser($Root, $Node, $Source) {
+          @{ playwright = '1.64.1'; revision = '1248'; version = '156.0.8078.4'; lockSha256 = ('b'*64); probeSha256 = ('a'*64)
+             executable = 'chromium_headless_shell-1248\chrome-headless-shell-win64\chrome-headless-shell.exe'; sha256 = ('c'*64)
+             packageFiles = 20; packageSha256 = ('d'*64); cacheFiles = 30; cacheSha256 = ('e'*64)
+             cache = "$Root\playwright-cache"; packages = "$Root\node_modules"; lock = "$Root\package-lock.json"; probe = "$Root\browser-probe.mjs" }
+        }
+        function Install-SpikeRust($Manifest, $Source, $Commit) {
+          $tDir = Join-Path $Manifest.childRoot 'target'
+          $null = New-Item -ItemType Directory -Path $tDir -Force
+          @{ target = $tDir; source = "$($Manifest.root)\rust\source"; toolchain = "$($Manifest.root)\rust\toolchain"; cargoHome = "$($Manifest.root)\rust\cargo-home"
+             rustc = "$($Manifest.root)\rust\toolchain\bin\rustc.exe"; cargo = "$($Manifest.root)\rust\toolchain\bin\cargo.exe"
+             linker = 'C:\vc\link.exe'; linkerSha256 = ('e'*64); commit = $Commit; msvcVersion = '14.44'; sdkVersion = '10.0.26100.0'
+             sourceFiles = 1; sourceSha256 = ('1'*64); cargoHomeFiles = 1; cargoHomeSha256 = ('2'*64); toolchainFiles = 1; toolchainSha256 = ('3'*64) }
+        }
+        function New-T00FullSuiteStaging {
+          param($Root,$ChildRoot,$SourceRoot,$Commit,$Sid,$Tools,$Browser,$Rust)
+          @{ schema = 1; root = $Root; childRoot = $ChildRoot; sourceRoot = $SourceRoot; commit = $Commit; sid = $Sid
+             bundlePath = "$Root\repo.bundle"; bundleSha256 = ('4'*64); sourceRef = "$Root\source"; sourceFiles = 10; sourceSha256 = ('5'*64)
+             pwsh = $Tools.pwsh; pwshDir = (Split-Path -Parent $Tools.pwsh); node = "$Root\node\node.exe"; nodeDir = "$Root\node"; npm = "$Root\node\npm.cmd"
+             nodeVersion = 'v24.19.0'; npmVersion = '11.0.0'; git = "$Root\git\cmd\git.exe"; gitDir = "$Root\git\cmd"; gitVersion = 'git version 2.47.0'
+             rust = ($Rust + @{ bin = "$Root\rust\toolchain\bin"; componentHashes = @{ rustfmt = ('6'*64); cargoClippy = ('7'*64) }; componentVersions = @{ rustfmt = 'rustfmt 1.8.0'; cargoClippy = 'clippy 0.1.85' } })
+             browser = $Browser; lockedNodeModules = "$Root\locked-node-modules"; packageLockSha256 = ('8'*64) }
+        }
+        function Invoke-SpikeWithoutGitSelectors([scriptblock]$Action) { & $Action }
+        function git { param($A,$B) $global:LASTEXITCODE = 0; $expectedCommit }
+        function Resolve-DnsName { param($Name,$Type) @{ IPAddress = '192.0.2.10' } }
+        function Get-Command { param($Name) @{ Source = "$pfRoot\$Name" } }
+        function Start-SpikeMode($Manifest, $ChildMode, $Credential, $ChildStage) {
+          $fixture.launched += "$ChildMode/$ChildStage"
+          $cRoot = $Manifest.childRoot
+          $coldOut = Join-Path $cRoot 'full-suite-cold'
+          $warmOut = Join-Path $cRoot 'full-suite-warm'
+          $cold = New-Mock14Phases $coldOut $fixture.sourceStable
+          $warm = New-Mock14Phases $warmOut $fixture.sourceStable
+          $warm.targetMode = 'Warm'; $warm.grandTotalSeconds = 18.0; $warm.deltaVsBudgetSeconds = -52.0
+          $childRes = @{
+            sid = $expectedSid; pid = 2234; canaryDenied = $true; outputWritable = $true; profileWritable = $true
+            start = (Get-SpikeTick); end = (Get-SpikeTick); probe = @{ connected = $true; loopback = $true }
+            versions = @{ powershell = '7.5.4'; node = 'v24.19.0' }
+            checkout = @{ checkout = (Join-Path $cRoot 'checkout'); commit = $expectedCommit; verifiedFiles = 40; nodeModulesCopied = $true; verified = $true }
+            cargoTargetDir = (Join-Path $cRoot 'target')
+            coldFullSuite = $cold; warmFullSuite = $warm
+          }
+          Save-SpikeJson $childRes (Join-Path $cRoot "$ChildStage.json")
+          $p = [pscustomobject]@{ Id = 2234; ExitCode = 0; HasExited = $true; StartTime = [DateTime]::UtcNow }
+          $p | Add-Member ScriptMethod WaitForExit { param($Timeout) $true }
+          $p | Add-Member ScriptMethod Kill { param($Tree) }
+          $p
+        }
+        function Get-SpikeRunRoot { $pfRoot }
+        function Get-SpikeInventory { $fixture.forbidden += 'inventory'; throw 'connected-full-suite touched NIC inventory' }
+        function Set-SpikeAdapter { $fixture.forbidden += 'nic'; throw 'connected-full-suite touched NIC' }
+        function Register-ScheduledTask { $fixture.forbidden += 'watchdog'; throw 'connected-full-suite registered Watchdog' }
+        function Get-SpikeTreeSeal { param($Path,[switch]$SkipRegistryLinks)
+          if ($Path -like '*\node_modules') { return @{ files = 20; sha256 = ('d'*64) } }
+          if ($Path -like '*\playwright-cache') { return @{ files = 30; sha256 = ('e'*64) } }
+          @{ files = 1; sha256 = ('1'*64) }
+        }
+        $oldSha = $env:GITHUB_SHA; $env:GITHUB_SHA = $expectedCommit
+        try {
+          Invoke-SpikeRun 1>$null
+          $receipt = Read-SpikeJson (Join-Path $outDir 'connected-full-suite.json')
+          if (!$receipt.pass -or $receipt.kind -cne 'connected-full-suite') { throw 'connected-full-suite receipt did not pass' }
+          if ($receipt.coldFullSuite.phaseCount -ne 14 -or $receipt.warmFullSuite.phaseCount -ne 14) { throw 'connected-full-suite missing 14 phases' }
+          if (!$receipt.coldFullSuite.allSourceStable -or !$receipt.warmFullSuite.allSourceStable) { throw 'connected-full-suite missing sourceStable' }
+          if ($receipt.checkout -notmatch '^\[controller\]\\child\\checkout$' -or $receipt.cargoTargetDir -notmatch '^\[controller\]\\child\\target$') { throw 'checkout or CARGO_TARGET_DIR escaped childRoot or failed redaction' }
+          if ($fixture.forbidden.Count -or ($fixture.launched -join ',') -cne 'Child/before') { throw 'connected-full-suite touched NIC or Watchdog' }
+          if (!(Test-Path -LiteralPath (Join-Path $outDir 'full-suite-logs\cold\ci-core\core-1.log')) -or !(Test-Path -LiteralPath (Join-Path $outDir 'full-suite-logs\warm\ci-hardware\hardware-1.log'))) {
+            throw 'connected-full-suite did not export per-phase logs'
+          }
+          $fixture.sourceStable = $false
+          $outDirBad = Join-Path $scratch.FullName 'out-connected-full-bad'
+          $Output = $outDirBad
+          Assert-Throws { Invoke-SpikeRun 1>$null } 'connected-full-suite unstable source'
+          $badReceipt = Read-SpikeJson (Join-Path $outDirBad 'connected-full-suite.json')
+          if ($badReceipt.pass) { throw 'unstable source produced pass=$true' }
+        } finally {
+          $env:GITHUB_SHA = $oldSha
+        }
+      }
+
+      # 3.3 disconnected-full-suite mock e2e (offline VM, SYSTEM Watchdog + Job Object, 14 phases, redaction)
+      & {
+        $Scenario = 'disconnected-full-suite'
+        $outDir = Join-Path $scratch.FullName 'out-disconnected-full'
+        $Output = $outDir
+        $expectedSid = 'S-1-5-21-123-456-789-1003'; $expectedCommit = 'd' * 40
+        $pfRoot = Join-Path $scratch.FullName 'ProgramFilesDisconn'
+        $null = New-Item -ItemType Directory -Path $pfRoot
+        $fixture = @{ launched = @(); registered = $false; unregistered = $false; timeLimitMinutes = 0; sourceStable = $true }
+        $opaqueGuid = '00000000-0000-0000-0000-000000000077'
+        $mockAdapters = @(
+          @{ guid = $opaqueGuid; device = 'PCI\VEN_OPAQUE_NIC'; index = 9; admin = 'Up'; status = 'Up'
+             identityProperties = @{ deviceId = 'opaque-dev-77'; interfaceName = 'NDIS\opaque-if-77'; netLuid = '777777777'; interfaceIndex = 9; interfaceAdminStatus = 1; hidden = $false; virtual = $false; hardware = $true }
+             bindings = @(@{ ComponentID = 'ms_tcpip'; Enabled = $true }) }
+        )
+        function Get-SpikePlatform { @{ windows = $true; admin = $true; actions = ''; runner = ''; workflow = ''; job = ''; temp = ''; branch = ''; offlineVm = $true; offlineVmFlag = $true; offlineVmReceipt = $vmReceiptPath } }
+        function Get-SpikeSid { 'S-1-5-21-123-456-789-500' }
+        function Get-SpikeRunRoot { $pfRoot }
+        function New-LocalUser { param($Name,$Password,[switch]$AccountNeverExpires,[switch]$PasswordNeverExpires) @{ SID = @{ Value = $expectedSid } } }
+        function Add-LocalGroupMember { param($SID,$Member) }
+        function Get-LocalGroup { @{ SID = @{ Value = 'S-1-5-32-545' } } }
+        function Get-LocalGroupMember { param($SID) @{ SID = @{ Value = $expectedSid } } }
+        function Remove-LocalUser { param($Name) }
+        function Set-SpikeAcl { param($Path,$Sid,$Rights) }
+        function Assert-SpikeSealed { param($Path,$ControllerSid) }
+        function Install-SpikeTools { param($Root,$Pwsh,$Node)
+          $null = New-Item -ItemType Directory -Path "$Root\powershell" -Force
+          'pwsh' | Set-Content "$Root\powershell\pwsh.exe"
+          @{ pwsh = "$Root\powershell\pwsh.exe"; node = 'mockNode'; runtimeFiles = 1; runtimeManifest = '{"schema":1,"files":{"pwsh.exe":"' + ('a'*64) + '"}}'; runtimeHash = ('b' * 64) }
+        }
+        function mockNode { $global:LASTEXITCODE = 0; 'v24.19.0' }
+        function Get-FileHash { param($Path,$LiteralPath) @{ Hash = ('a' * 64) } }
+        function Install-SpikeBrowser($Root, $Node, $Source) {
+          @{ playwright = '1.64.1'; revision = '1248'; version = '156.0.8078.4'; lockSha256 = ('b'*64); probeSha256 = ('a'*64)
+             executable = 'chromium_headless_shell-1248\chrome-headless-shell-win64\chrome-headless-shell.exe'; sha256 = ('c'*64)
+             packageFiles = 20; packageSha256 = ('d'*64); cacheFiles = 30; cacheSha256 = ('e'*64)
+             cache = "$Root\playwright-cache"; packages = "$Root\node_modules"; lock = "$Root\package-lock.json"; probe = "$Root\browser-probe.mjs" }
+        }
+        function Install-SpikeRust($Manifest, $Source, $Commit) {
+          $tDir = Join-Path $Manifest.childRoot 'target'
+          $null = New-Item -ItemType Directory -Path $tDir -Force
+          @{ target = $tDir; source = "$($Manifest.root)\rust\source"; toolchain = "$($Manifest.root)\rust\toolchain"; cargoHome = "$($Manifest.root)\rust\cargo-home"
+             rustc = "$($Manifest.root)\rust\toolchain\bin\rustc.exe"; cargo = "$($Manifest.root)\rust\toolchain\bin\cargo.exe"
+             linker = 'C:\vc\link.exe'; linkerSha256 = ('e'*64); commit = $Commit; msvcVersion = '14.44'; sdkVersion = '10.0.26100.0'
+             sourceFiles = 1; sourceSha256 = ('1'*64); cargoHomeFiles = 1; cargoHomeSha256 = ('2'*64); toolchainFiles = 1; toolchainSha256 = ('3'*64) }
+        }
+        function New-T00FullSuiteStaging {
+          param($Root,$ChildRoot,$SourceRoot,$Commit,$Sid,$Tools,$Browser,$Rust)
+          @{ schema = 1; root = $Root; childRoot = $ChildRoot; sourceRoot = $SourceRoot; commit = $Commit; sid = $Sid
+             bundlePath = "$Root\repo.bundle"; bundleSha256 = ('4'*64); sourceRef = "$Root\source"; sourceFiles = 10; sourceSha256 = ('5'*64)
+             pwsh = $Tools.pwsh; pwshDir = (Split-Path -Parent $Tools.pwsh); node = "$Root\node\node.exe"; nodeDir = "$Root\node"; npm = "$Root\node\npm.cmd"
+             nodeVersion = 'v24.19.0'; npmVersion = '11.0.0'; git = "$Root\git\cmd\git.exe"; gitDir = "$Root\git\cmd"; gitVersion = 'git version 2.47.0'
+             rust = ($Rust + @{ bin = "$Root\rust\toolchain\bin"; componentHashes = @{ rustfmt = ('6'*64); cargoClippy = ('7'*64) }; componentVersions = @{ rustfmt = 'rustfmt 1.8.0'; cargoClippy = 'clippy 0.1.85' } })
+             browser = $Browser; lockedNodeModules = "$Root\locked-node-modules"; packageLockSha256 = ('8'*64) }
+        }
+        function Invoke-SpikeWithoutGitSelectors([scriptblock]$Action) { & $Action }
+        function git { param($A,$B) $global:LASTEXITCODE = 0; $expectedCommit }
+        function Resolve-DnsName { param($Name,$Type) @{ IPAddress = '192.0.2.10' } }
+        function Get-Command { param($Name) @{ Source = "$pfRoot\$Name" } }
+        function Get-SpikeInventory { @{ tick = (Get-SpikeTick); utc = [DateTime]::UtcNow.ToString('o'); adapters = $mockAdapters; interfaces = @(@{ InterfaceIndex = 9 }); routes = @(@{ InterfaceIndex = 9 }) } }
+        function New-ScheduledTaskAction { param($Execute,$Argument,$WorkingDirectory) @{ Execute = $Execute; Argument = $Argument } }
+        function New-ScheduledTaskSettingsSet { param($ExecutionTimeLimit,[switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries)
+          $fixture.timeLimitMinutes = $ExecutionTimeLimit.TotalMinutes
+          @{ ExecutionTimeLimit = $ExecutionTimeLimit; RunOnlyIfNetworkAvailable = $false; RunOnlyIfIdle = $false }
+        }
+        function Register-ScheduledTask { param($TaskName,$Action,$Settings,$User,$RunLevel) $fixture.registered = $true }
+        function Unregister-ScheduledTask { param($TaskName,[switch]$Confirm) $fixture.unregistered = $true }
+        function Start-ScheduledTask {
+          param($TaskName)
+          $root = $fixture.currentRoot
+          $cRoot = Join-Path $root 'child'
+          $arm = Read-SpikeJson (Join-Path $root 'arm.json')
+          $disabledTick = (Get-SpikeTick)
+          Save-SpikeJson @{ pid = 9001; sid = 'S-1-5-18'; trackingAbsent = $true; independent = $true; snapshot = 'ok' } (Join-Path $root 'ack.json')
+          Save-SpikeJson @{ tick = $disabledTick; adapters = $mockAdapters } (Join-Path $root 'release.json')
+          $suiteOut = Join-Path $cRoot 'full-suite-during'
+          $fs = New-Mock14Phases $suiteOut $fixture.sourceStable
+          # Inject sensitive adapter/root token into one log to verify Protect-SpikeEvidence redaction!
+          "secret root=$root adapter=$opaqueGuid pnp=PCI\VEN_OPAQUE_NIC dev=opaque-dev-77" | Set-Content -LiteralPath (Join-Path $suiteOut 'ci-core\core-1.log')
+          $duringStart = (Get-SpikeTick)
+          $duringEnd = $duringStart + 100
+          Save-SpikeJson @{
+            sid = $expectedSid; pid = 3334; canaryDenied = $true; outputWritable = $true; profileWritable = $true
+            start = $duringStart; end = $duringEnd; probe = @{ connected = $false; loopback = $true }
+            checkout = @{ checkout = (Join-Path $cRoot 'checkout'); commit = $expectedCommit; verifiedFiles = 40; nodeModulesCopied = $true; verified = $true }
+            cargoTargetDir = (Join-Path $cRoot 'target')
+            fullSuite = $fs
+          } (Join-Path $cRoot 'during.json')
+          $restoreTick = $duringEnd + [Diagnostics.Stopwatch]::Frequency
+          Save-SpikeJson @{
+            samples = @(@{ tick = ($disabledTick + 10); isolated = $true; adapters = $mockAdapters })
+            error = $null; complete = $true
+          } (Join-Path $root 'timeline.json')
+          Save-SpikeJson @{
+            pass = $true; deadline = $arm.deadline; trigger = 'child-exited'; childStopped = $true; supervisorStopped = $true; networkHeld = $false
+            restoreStart = $restoreTick; restoreEnd = ($restoreTick + 10); errors = @()
+            jobContainment = @{
+              limits = @{ limitFlags = '0x2208'; activeProcessLimit = 128; jobMemoryLimitBytes = 6442450944; breakawayAllowed = $false }
+              totalProcesses = 18; totalTerminatedProcesses = 18; peakJobMemoryBytes = 104857600; activeProcessesAfter = 0; terminatedByJob = $true; allExited = $true
+            }
+          } (Join-Path $root 'recovery.json')
+        }
+        function Start-SpikeMode($Manifest, $ChildMode, $Credential, $ChildStage) {
+          $fixture.launched += "$ChildMode/$ChildStage"
+          $fixture.currentRoot = $Manifest.root
+          $cRoot = $Manifest.childRoot
+          if ($ChildMode -eq 'Child' -and $ChildStage -in @('before','after')) {
+            Save-SpikeJson @{ sid = $expectedSid; pid = 3331; start = (Get-SpikeTick); end = (Get-SpikeTick); canaryDenied = $true; outputWritable = $true; profileWritable = $true; probe = @{ connected = $true; loopback = $true } } (Join-Path $cRoot "$ChildStage.json")
+          } elseif ($ChildMode -eq 'Child' -and $ChildStage -eq 'during') {
+            Save-SpikeJson @{ sid = $expectedSid; pid = 3334 } (Join-Path $cRoot 'ready.json')
+          } elseif ($ChildMode -eq 'Monitor') {
+            Save-SpikeJson @{ pid = 3335 } (Join-Path $Manifest.root 'monitor-ready.json')
+          } elseif ($ChildMode -eq 'Supervisor') {
+            $tick = Get-SpikeTick
+            Save-SpikeJson @{ tick = $tick; deadline = $tick + [int64]$Manifest.seconds * [Diagnostics.Stopwatch]::Frequency; child = @{ id = 3334; start = 123 }; supervisor = @{ id = 3336; start = 122 } } (Join-Path $Manifest.root 'arm.json')
+          }
+          $p = [pscustomobject]@{ Id = $(if ($ChildStage -eq 'during') { 3334 } elseif ($ChildMode -eq 'Supervisor') { 3336 } else { 3331 }); ExitCode = 0; HasExited = $true; StartTime = [DateTime]::UtcNow }
+          $p | Add-Member ScriptMethod WaitForExit { param($Timeout) $true }
+          $p | Add-Member ScriptMethod Kill { param($Tree) }
+          $p
+        }
+        Invoke-SpikeRun 1>$null
+        $proofPath = Join-Path $outDir 'proof.json'
+        $proofRaw = Get-Content -LiteralPath $proofPath -Raw
+        $proofObj = Read-SpikeJson $proofPath
+        if (!$proofObj.pass -or $proofObj.kind -cne 'disconnected-full-suite') { throw 'disconnected-full-suite proof did not pass' }
+        if ($fixture.timeLimitMinutes -lt 8) { throw "Watchdog ExecutionTimeLimit too low for 14-phase suite: $($fixture.timeLimitMinutes)" }
+        if ($proofObj.fullSuite.phaseCount -ne 14 -or !$proofObj.fullSuite.allSourceStable) { throw 'disconnected-full-suite missing 14 stable phases' }
+        if ($proofObj.checkout -notmatch '^\[controller\]\\child\\checkout$' -or $proofObj.cargoTargetDir -notmatch '^\[controller\]\\child\\target$') { throw 'disconnected-full-suite checkout/target path failed' }
+        if (!$proofObj.jobContainment -or $proofObj.jobContainment.activeProcessesAfter -ne 0 -or $proofObj.jobContainment.totalProcesses -ne 18 -or $proofObj.jobContainment.peakJobMemoryBytes -ne 104857600) { throw 'disconnected-full-suite missing Job containment accounting' }
+        if ($proofObj.isolationDurationSeconds -le 0) { throw 'disconnected-full-suite missing isolationDurationSeconds' }
+        if ($proofRaw -match [regex]::Escape($opaqueGuid) -or $proofRaw -match 'VEN_OPAQUE_NIC|opaque-dev-77|opaque-if-77|777777777' -or $proofRaw -match [regex]::Escape($fixture.currentRoot)) {
+          throw 'Protect-SpikeEvidence failed to redact adapter identities or controller root in proof.json'
+        }
+        $exportedLog = Get-Content -LiteralPath (Join-Path $outDir 'full-suite-logs\ci-core\core-1.log') -Raw
+        if ($exportedLog -match [regex]::Escape($opaqueGuid) -or $exportedLog -match 'VEN_OPAQUE_NIC|opaque-dev-77' -or $exportedLog -match [regex]::Escape($fixture.currentRoot)) {
+          throw 'Protect-SpikeEvidence failed to redact exported full-suite phase log'
+        }
+      }
+
+      # 3.4 Copy-T00NodeAndNpm accepts unsealed hostedtoolcache node.exe source while sealing staged copy
+      & {
+        $tcNodeDir = Join-Path $scratch.FullName 'hostedtoolcache\node\24.19.0\x64'
+        $null = New-Item -ItemType Directory -Path "$tcNodeDir\node_modules\npm\bin" -Force
+        Copy-Item (Get-Command node.exe).Source "$tcNodeDir\node.exe"
+        'echo npm' | Set-Content "$tcNodeDir\npm.cmd"
+        'console.log("11.0.0")' | Set-Content "$tcNodeDir\node_modules\npm\bin\npm-cli.js"
+        $sealedRoot = Join-Path $scratch.FullName 'sealed-node-root'
+        $null = New-Item -ItemType Directory -Path $sealedRoot
+        $script:sealedStaged = [Collections.Generic.List[string]]::new()
+        $origSealed = ${function:Assert-SpikeSealed}
+        function Assert-SpikeSealed([string]$Path, [string]$ControllerSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) {
+          if ($Path.StartsWith($sealedRoot, [StringComparison]::OrdinalIgnoreCase)) { $script:sealedStaged.Add($Path); return }
+          & $origSealed $Path $ControllerSid
+        }
+        $nodeOut = Copy-T00NodeAndNpm $sealedRoot "$tcNodeDir\node.exe" ''
+        if ($script:sealedStaged -notcontains "$sealedRoot\node\node.exe" -or $script:sealedStaged -notcontains "$sealedRoot\node\npm.cmd" -or !$nodeOut.nodeSha256) {
+          throw 'Copy-T00NodeAndNpm did not seal staged node/npm copies'
+        }
+      }
+
+      Write-Output 'PASS Round 3 FullSuite checks (offline VM host guards, connected-full-suite & disconnected-full-suite e2e)'
+    } finally {
+      $scratch.Delete($true)
+    }
+  }
+  if ($Focus -ceq 'FullSuite') { return }
 }
 & {
   $scratch = [IO.Directory]::CreateTempSubdirectory('t00-rust-proof-')
@@ -1205,7 +1733,9 @@ function Get-NetAdapter { param([switch]$IncludeHidden) [pscustomobject]@{ mock 
 function Get-SpikeAdapterMatches($Adapter,$Objects) { [pscustomobject]@{ mock = $true } }
 function Get-SpikeInventory { @{ adapters = $(if ($script:rejectAck) { @($manifest.adapters[0],$manifest.adapters[1]) } else { @($manifest.adapters) }) } }
 function Wait-SpikeFile { param($Path,$Seconds) @{ tick = 100; deadline = 100 + 15 * [Diagnostics.Stopwatch]::Frequency; child = @{ id = $script:fakeChild; start = 123 }; supervisor = @{ id = $script:fakeSupervisor; start = 123 } } }
-function Invoke-SpikeRecovery { param($Manifest,$Arm,$Path) @{ pass = $true } }
+function New-T00ContainmentJob { param($Identity,$ActiveProcessLimit,$JobMemoryLimitBytes) @{ targetPid = $Identity.id; isProcessInJob = $true; limits = @{ limitFlags = '0x2208' } } }
+function Close-T00ContainmentJob { param($Job) }
+function Invoke-SpikeRecovery { param($Manifest,$Arm,$Path,$ContainmentJob) @{ pass = $true } }
 $parseTokens = $null; $parseErrors = $null
 $sourceAst = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$parseTokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw 'Unable to parse watchdog dispatch' }
