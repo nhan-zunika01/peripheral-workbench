@@ -1263,6 +1263,48 @@ function Export-SpikeFullSuiteLogs($Summary, [string]$DestDir, $Manifest, [strin
     }
   }
 }
+function Export-SpikeDiagnostics([string]$Root, [string]$ChildRoot, [string]$OutputDir, $Manifest) {
+  if ([string]::IsNullOrWhiteSpace($Root) -or !(Test-Path -LiteralPath $Root)) { return }
+  $diagDir = Join-Path $OutputDir 'diagnostic-logs'
+  if (!(Test-Path -LiteralPath $diagDir)) { $null = New-Item -ItemType Directory -Path $diagDir -Force }
+  foreach ($file in Get-ChildItem -LiteralPath $Root -File -ErrorAction SilentlyContinue) {
+    if ($file.Extension -in @('.log','.stderr')) {
+      try {
+        $raw = Get-Content -LiteralPath $file.FullName -Raw
+        if ($null -eq $raw) { $raw = '' }
+        Protect-SpikeEvidence $raw $Manifest $Root -PlainText | Set-Content -LiteralPath (Join-Path $diagDir $file.Name)
+      } catch {}
+    }
+  }
+  if (![string]::IsNullOrWhiteSpace($ChildRoot) -and (Test-Path -LiteralPath $ChildRoot)) {
+    foreach ($fsDir in Get-ChildItem -LiteralPath $ChildRoot -Directory -Filter 'full-suite-*' -ErrorAction SilentlyContinue) {
+      $outFsDir = Join-Path $diagDir $fsDir.Name
+      if (!(Test-Path -LiteralPath $outFsDir)) { $null = New-Item -ItemType Directory -Path $outFsDir -Force }
+      foreach ($topFile in Get-ChildItem -LiteralPath $fsDir.FullName -File -ErrorAction SilentlyContinue) {
+        if ($topFile.Extension -in @('.log','.stderr')) {
+          try {
+            $raw = Get-Content -LiteralPath $topFile.FullName -Raw
+            if ($null -eq $raw) { $raw = '' }
+            Protect-SpikeEvidence $raw $Manifest $Root -PlainText | Set-Content -LiteralPath (Join-Path $outFsDir $topFile.Name)
+          } catch {}
+        }
+      }
+      foreach ($suiteDir in Get-ChildItem -LiteralPath $fsDir.FullName -Directory -Filter 'ci-*' -ErrorAction SilentlyContinue) {
+        $outSuiteDir = Join-Path $outFsDir $suiteDir.Name
+        if (!(Test-Path -LiteralPath $outSuiteDir)) { $null = New-Item -ItemType Directory -Path $outSuiteDir -Force }
+        foreach ($sFile in Get-ChildItem -LiteralPath $suiteDir.FullName -File -ErrorAction SilentlyContinue) {
+          if ($sFile.Extension -in @('.log','.stderr','.json')) {
+            try {
+              $raw = Get-Content -LiteralPath $sFile.FullName -Raw
+              if ($null -eq $raw) { $raw = '' }
+              Protect-SpikeEvidence $raw $Manifest $Root -PlainText | Set-Content -LiteralPath (Join-Path $outSuiteDir $sFile.Name)
+            } catch {}
+          }
+        }
+      }
+    }
+  }
+}
 function Invoke-SpikeRun {
   $platform = Get-SpikePlatform
   $isConnectedPreflight = $Scenario -eq 'connected-preflight'
@@ -1523,6 +1565,9 @@ function Invoke-SpikeRun {
         foreach ($log in Get-ChildItem -LiteralPath $root -File -Filter '*.stderr') {
           Protect-SpikeEvidence (Get-Content -LiteralPath $log.FullName -Raw) $manifest $root -PlainText | Set-Content -LiteralPath (Join-Path $Output $log.Name)
         }
+      }
+      if ($usesFullSuite -and (!$proof.pass -or $proof.error)) {
+        Export-SpikeDiagnostics $root $childRoot $Output $manifest
       }
     } catch {
       if (!$proof.error) { throw }

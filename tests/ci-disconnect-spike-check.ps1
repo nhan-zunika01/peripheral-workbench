@@ -562,6 +562,70 @@ $p = 1..$n | ForEach-Object { @{ phase = "$Suite-$_"; seconds = 1.1; exitCode = 
         }
       }
 
+      # 3.6 connected-full-suite exports redacted diagnostic logs when Child fails
+      & {
+        $Scenario = 'connected-full-suite'
+        $outDirDiag = Join-Path $scratch.FullName 'out-connected-diag'
+        $Output = $outDirDiag
+        $expectedSid = 'S-1-5-21-123-456-789-1004'; $expectedCommit = 'e' * 40
+        $pfRoot = Join-Path $scratch.FullName 'ProgramFilesDiag'
+        $null = New-Item -ItemType Directory -Path $pfRoot
+        $diagRoot = @{ path = '' }
+        function Get-SpikePlatform { @{ windows = $true; admin = $true; actions = 'true'; runner = 'github-hosted'; workflow = 'T00 disconnect feasibility'; job = 'spike'; temp = 'C:\runner\temp'; branch = 'refs/heads/codex/t00-gate-c' } }
+        function Get-SpikeSid { 'S-1-5-21-123-456-789-500' }
+        function Get-SpikeRunRoot { $pfRoot }
+        function New-LocalUser { param($Name,$Password,[switch]$AccountNeverExpires,[switch]$PasswordNeverExpires) @{ SID = @{ Value = $expectedSid } } }
+        function Add-LocalGroupMember { param($SID,$Member) }
+        function Get-LocalGroup { @{ SID = @{ Value = 'S-1-5-32-545' } } }
+        function Get-LocalGroupMember { param($SID) @{ SID = @{ Value = $expectedSid } } }
+        function Remove-LocalUser { param($Name) }
+        function Set-SpikeAcl { param($Path,$Sid,$Rights) }
+        function Assert-SpikeSealed { param($Path,$ControllerSid) }
+        function Install-SpikeTools { param($Root,$Pwsh,$Node)
+          $null = New-Item -ItemType Directory -Path "$Root\powershell" -Force
+          'pwsh' | Set-Content "$Root\powershell\pwsh.exe"
+          @{ pwsh = "$Root\powershell\pwsh.exe"; node = 'mockNode'; runtimeFiles = 1; runtimeManifest = '{"schema":1,"files":{"pwsh.exe":"' + ('a'*64) + '"}}'; runtimeHash = ('b' * 64) }
+        }
+        function mockNode { $global:LASTEXITCODE = 0; 'v24.19.0' }
+        function Get-FileHash { param($Path,$LiteralPath) @{ Hash = ('a' * 64) } }
+        function Install-SpikeBrowser($Root, $Node, $Source) { @{ cache = "$Root\playwright-cache" } }
+        function Install-SpikeRust($Manifest, $Source, $Commit) { @{ target = "$($Manifest.childRoot)\target"; source = "$($Manifest.root)\rust\source"; toolchain = "$($Manifest.root)\rust\toolchain"; cargoHome = "$($Manifest.root)\rust\cargo-home"; rustc = 'rustc.exe'; cargo = 'cargo.exe'; linker = 'link.exe' } }
+        function New-T00FullSuiteStaging { param($Root,$ChildRoot,$SourceRoot,$Commit,$Sid,$Tools,$Browser,$Rust) @{ sourceFiles = 1; sourceSha256 = ('1'*64); bundleSha256 = ('2'*64); packageLockSha256 = ('3'*64); rust = @{ componentHashes = @{} } } }
+        function Invoke-SpikeWithoutGitSelectors([scriptblock]$Action) { & $Action }
+        function git { param($A,$B) $global:LASTEXITCODE = 0; $expectedCommit }
+        function Resolve-DnsName { param($Name,$Type) @{ IPAddress = '192.0.2.10' } }
+        function Get-Command { param($Name) @{ Source = "$pfRoot\$Name" } }
+        function Start-SpikeMode($Manifest, $ChildMode, $Credential, $ChildStage) {
+          $diagRoot.path = $Manifest.root
+          "child-stdout root=$($Manifest.root)" | Set-Content -LiteralPath (Join-Path $Manifest.root 'Child-before.log')
+          "child-stderr failed at $($Manifest.root)" | Set-Content -LiteralPath (Join-Path $Manifest.root 'Child-before.stderr')
+          $fsDir = Join-Path $Manifest.childRoot 'full-suite-cold\ci-core'
+          $null = New-Item -ItemType Directory -Path $fsDir -Force
+          "runner-out $($Manifest.root)" | Set-Content -LiteralPath (Join-Path $Manifest.childRoot 'full-suite-cold\ci-core-runner.log')
+          "runner-err $($Manifest.root)" | Set-Content -LiteralPath (Join-Path $Manifest.childRoot 'full-suite-cold\ci-core-runner.log.stderr')
+          "phase-log $($Manifest.root)" | Set-Content -LiteralPath (Join-Path $fsDir 'cargo-test.log')
+          $p = [pscustomobject]@{ Id = 4434; ExitCode = 1; HasExited = $true; StartTime = [DateTime]::UtcNow }
+          $p | Add-Member ScriptMethod WaitForExit { param($Timeout) $true }
+          $p | Add-Member ScriptMethod Kill { param($Tree) }
+          $p
+        }
+        $oldSha = $env:GITHUB_SHA; $env:GITHUB_SHA = $expectedCommit
+        try {
+          Assert-Throws { Invoke-SpikeRun 1>$null } 'connected-full-suite baseline exit 1'
+          $diagDir = Join-Path $outDirDiag 'diagnostic-logs'
+          foreach ($rel in @('Child-before.log','Child-before.stderr','full-suite-cold\ci-core-runner.log','full-suite-cold\ci-core-runner.log.stderr','full-suite-cold\ci-core\cargo-test.log')) {
+            $exported = Join-Path $diagDir $rel
+            if (!(Test-Path -LiteralPath $exported)) { throw "Missing exported diagnostic log on failure: $rel" }
+            $txt = Get-Content -LiteralPath $exported -Raw
+            if ($txt -match [regex]::Escape($diagRoot.path) -or $txt -notmatch '\[controller\]') {
+              throw "Diagnostic log was not redacted: $rel"
+            }
+          }
+        } finally {
+          $env:GITHUB_SHA = $oldSha
+        }
+      }
+
       Write-Output 'PASS Round 3 FullSuite checks (offline VM host guards, connected-full-suite & disconnected-full-suite e2e)'
     } finally {
       $scratch.Delete($true)
